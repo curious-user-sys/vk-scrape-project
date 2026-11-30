@@ -9,6 +9,7 @@ import type {
   PostLiker,
   Source,
   SourceType,
+  PaginatedComments
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
@@ -306,4 +307,10 @@ getSourceFollowers: (
       items: FollowerEntry[];
     }>(`/api/sources/${sourceId}/followers?${qs.toString()}`);
   },
+
+  getPostComments: (postId: number, page = 1, pageSize = 10) =>
+    request<PaginatedComments>(
+      `/api/posts/${postId}/comments?page=${page}&page_size=${pageSize}`
+    ),
 };
+

@@ -96,3 +96,31 @@ class PaginatedPostsOut(BaseModel):
     page_size: int
     total_pages: int
     items: list[PostListItem]
+
+
+class CommentItemOut(BaseModel):
+    vk_comment_id: int
+    parent_vk_comment_id: int | None = None
+    reply_to_vk_comment_id: int | None = None
+    from_id: int | None = None
+    author_name: str | None = None
+    text: str | None = None
+    published_at: datetime
+    likes_count: int = 0
+    attachments: list[dict[str, Any]] | None = None
+    thread_count: int = 0
+    replies: list["CommentItemOut"] = []
+
+
+CommentItemOut.model_rebuild()
+
+
+class PaginatedCommentsOut(BaseModel):
+    post_id: int
+    total_count: int
+    page: int
+    page_size: int
+    has_more: bool
+    added_count: int
+    updated_count: int
+    items: list[CommentItemOut]

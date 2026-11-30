@@ -17,9 +17,10 @@ from app.schemas.vk import (
     SourceCreate,
     SourceOut,
     SourceUpdate,
+    PaginatedCommentsOut
 )
 from app.scraper.vk_client import VkClient, VkNotFoundError, VkScraperError
-from app.services.collector import run_collection
+from app.services.collector import run_collection, upsert_comments
 import httpx
 import html as html_lib
 import re
@@ -401,3 +402,48 @@ def list_source_followers(
             for r in items
         ],
     }
+
+
+@router.get("/posts/{post_id}/comments", response_model=PaginatedCommentsOut)
+def get_post_comments(
+    post_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+):
+    post = db.query(Post).options(joinedload(Post.source)).filter(Post.id == post_id).first()
+    if not post or not post.source:
+        raise HTTPException(status_code=404, detail="Gönderi bulunamadı.")
+
+    offset = (page - 1) * page_size
+    client = VkClient(request_delay=0.0, max_retries=2)
+    try:
+        fetched = client.fetch_post_comments(
+            owner_id=post.source.vk_owner_id,
+            post_id=post.vk_post_id,
+            offset=offset,
+            count=page_size,
+            thread_items_count=page_size,
+        )
+    except VkNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VkScraperError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    added, updated = upsert_comments(db, post.id, fetched["flat_comments"])
+    db.commit()
+
+    current_level = fetched["current_level_count"]
+    total_count = fetched["total_count"]
+    has_more = current_level > 0 and (offset + current_level) < total_count
+
+    return PaginatedCommentsOut(
+        post_id=post.id,
+        total_count=total_count,
+        page=page,
+        page_size=page_size,
+        has_more=has_more,
+        added_count=added,
+        updated_count=updated,
+        items=fetched["comments"],
+    )

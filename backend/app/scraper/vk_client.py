@@ -13,8 +13,6 @@ from app.core.config import settings
 VK_API_BASE = "https://web.api.vk.ru"
 VK_LOGIN_BASE = "https://login.vk.ru"
 VK_SITE = "https://vk.com"
-VK_APP_ID = 6287487
-VK_APP_SECRET = "QbYic1K3lEV5kTGiqlq2"
 VK_ANONYMOUS_SCOPES = "audio_anonymous,video_anonymous,photos_anonymous,profile_anonymous"
 VK_API_VERSION = "5.289"
 POSTS_PER_PAGE = 20
@@ -340,28 +338,6 @@ class VkClient:
         """Açık/kapalı profil için takipçi, fotoğraf ve video erişimini test edip özet veriyi çeker."""
         extras: dict = {}
 
-        # # 1. Takipçiler
-        # try:
-        #     f_resp = self._call(
-        #         "users.getFollowers",
-        #         {"user_id": user_id, "offset": 0, "count": 10, "fields": "photo_50,screen_name"},
-        #     )
-        #     extras["followers"] = {
-        #         "accessible": True,
-        #         "total": f_resp.get("count", 0),
-        #         "sample": [
-        #             {
-        #                 "id": item.get("id"),
-        #                 "name": f"{item.get('first_name', '')} {item.get('last_name', '')}".strip(),
-        #                 "url": f"{VK_SITE}/{item.get('screen_name') or 'id' + str(item.get('id'))}",
-        #             }
-        #             for item in (f_resp.get("items") or [])
-        #         ],
-        #     }
-        # except VkScraperError as exc:
-        #     extras["followers"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
-        
-
         # 1. Takipçiler (sayfalı çekim, varsayılan en fazla 500 kayıt)
         try:
             follower_items: list[dict] = []
@@ -610,3 +586,217 @@ class VkClient:
                 )
 
         return total, parsed
+
+    @staticmethod
+    def _parse_comment(
+        raw: dict,
+        profiles_map: dict[int, str] | None = None,
+        groups_map: dict[int, str] | None = None,
+        parent_vk_comment_id: int | None = None,
+        thread_count: int = 0,
+    ) -> dict:
+        
+        profiles = profiles_map or {}
+        groups = groups_map or {}
+
+        vk_comment_id = int(raw["id"])
+        raw_from_id = raw.get("from_id")
+        from_id = int(raw_from_id) if raw_from_id is not None else None
+
+        author_name: str | None = None
+        if from_id is not None:
+            if from_id > 0:
+                author_name = profiles.get(from_id) or f"id{from_id}"
+            elif from_id < 0:
+                gid = abs(from_id)
+                author_name = groups.get(gid) or f"club{gid}"
+
+        raw_text = raw.get("text")
+        clean_text = html_lib.unescape(raw_text).strip() if isinstance(raw_text, str) else None
+
+        ts = raw.get("date")
+        published_at = (
+            datetime.fromtimestamp(int(ts), tz=timezone.utc)
+            if ts
+            else datetime.now(timezone.utc)
+        )
+
+        raw_reply_comment = raw.get("reply_to_comment")
+        reply_to_vk_comment_id = (
+            int(raw_reply_comment) if raw_reply_comment is not None else None
+        )
+
+        raw_reply_user = raw.get("reply_to_user")
+        reply_to_vk_user_id = (
+            int(raw_reply_user) if raw_reply_user is not None else None
+        )
+
+        attachments: list[dict] = []
+        for att in raw.get("attachments") or []:
+            att_type = att.get("type")
+            body = att.get(att_type) if isinstance(att, dict) and att_type else None
+            if not isinstance(body, dict):
+                continue
+            item: dict = {"type": att_type}
+            if att_type == "photo":
+                sizes = body.get("sizes") or []
+                if sizes:
+                    best = max(
+                        sizes, key=lambda s: (s.get("width", 0), s.get("height", 0))
+                    )
+                    item["url"] = best.get("url")
+            elif att_type == "link":
+                item["url"] = body.get("url")
+                item["title"] = body.get("title")
+            elif att_type == "video":
+                item["title"] = body.get("title")
+                item["url"] = f"{VK_SITE}/video{body.get('owner_id')}_{body.get('id')}"
+            elif att_type == "doc":
+                item["title"] = body.get("title")
+                item["url"] = body.get("url")
+            attachments.append(item)
+
+        return {
+            "vk_comment_id": vk_comment_id,
+            "parent_vk_comment_id": parent_vk_comment_id,
+            "reply_to_vk_comment_id": reply_to_vk_comment_id,
+            "reply_to_vk_user_id": reply_to_vk_user_id,
+            "from_id": from_id,
+            "author_name": author_name,
+            "text": clean_text or None,
+            "published_at": published_at,
+            "likes_count": int((raw.get("likes") or {}).get("count", 0)),
+            "attachments": attachments,
+            "thread_count": int(thread_count),
+        }
+
+    def fetch_post_comments(
+        self,
+        owner_id: int,
+        post_id: int,
+        offset: int = 0,
+        count: int = 10,
+        thread_items_count: int = 10,
+    ) -> dict:
+        """Gönderi yorumlarını sayfalı çeker; varsa alt yorumları (thread) da dahil eder."""
+        resp = self._call(
+            "wall.getComments",
+            {
+                "owner_id": owner_id,
+                "post_id": post_id,
+                "offset": offset,
+                "count": count,
+                "thread_items_count": thread_items_count,
+                "extended": 1,
+            },
+        )
+
+        if not isinstance(resp, dict):
+            return {
+                "total_count": 0,
+                "current_level_count": 0,
+                "comments": [],
+                "flat_comments": [],
+            }
+
+        profiles_map: dict[int, str] = {}
+        for p in resp.get("profiles") or []:
+            pid = p.get("id")
+            if pid is not None:
+                full_name = " ".join(
+                    part for part in (p.get("first_name"), p.get("last_name")) if part
+                )
+                profiles_map[int(pid)] = full_name or f"id{pid}"
+
+        groups_map: dict[int, str] = {}
+        for g in resp.get("groups") or []:
+            gid = g.get("id")
+            if gid is not None:
+                groups_map[int(gid)] = g.get("name") or f"club{gid}"
+
+        raw_items = resp.get("items") or []
+        comments_tree: list[dict] = []
+        flat_comments: list[dict] = []
+
+        for raw_top in raw_items:
+            top_id = int(raw_top["id"])
+            thread_obj = raw_top.get("thread") if isinstance(raw_top.get("thread"), dict) else {}
+            reported_thread_count = int(thread_obj.get("count", 0))
+            raw_thread_items = list(thread_obj.get("items") or [])
+
+            # Bir yorumun altında 10'dan fazla alt yorum varsa kalanları comment_id ile çek
+            seen_thread_ids = {int(item["id"]) for item in raw_thread_items if item.get("id") is not None}
+            if reported_thread_count > len(raw_thread_items):
+                extra_offset = len(raw_thread_items)
+                while extra_offset < reported_thread_count:
+                    thread_resp = self._call(
+                        "wall.getComments",
+                        {
+                            "owner_id": owner_id,
+                            "post_id": post_id,
+                            "comment_id": top_id,
+                            "offset": extra_offset,
+                            "count": 100,
+                            "extended": 1,
+                        },
+                    )
+                    if not isinstance(thread_resp, dict):
+                        break
+
+                    for p in thread_resp.get("profiles") or []:
+                        pid = p.get("id")
+                        if pid is not None and int(pid) not in profiles_map:
+                            full_name = " ".join(
+                                part for part in (p.get("first_name"), p.get("last_name")) if part
+                            )
+                            profiles_map[int(pid)] = full_name or f"id{pid}"
+
+                    for g in thread_resp.get("groups") or []:
+                        gid = g.get("id")
+                        if gid is not None and int(gid) not in groups_map:
+                            groups_map[int(gid)] = g.get("name") or f"club{gid}"
+
+                    extra_batch = thread_resp.get("items") or []
+                    if not extra_batch:
+                        break
+
+                    for item in extra_batch:
+                        iid = item.get("id")
+                        if iid is not None and int(iid) not in seen_thread_ids:
+                            seen_thread_ids.add(int(iid))
+                            raw_thread_items.append(item)
+
+                    if len(extra_batch) < 100:
+                        break
+                    extra_offset += len(extra_batch)
+
+            parsed_top = self._parse_comment(
+                raw_top,
+                profiles_map=profiles_map,
+                groups_map=groups_map,
+                parent_vk_comment_id=None,
+                thread_count=reported_thread_count,
+            )
+
+            parsed_replies: list[dict] = []
+            for raw_reply in raw_thread_items:
+                parsed_reply = self._parse_comment(
+                    raw_reply,
+                    profiles_map=profiles_map,
+                    groups_map=groups_map,
+                    parent_vk_comment_id=top_id,
+                    thread_count=0,
+                )
+                parsed_replies.append(parsed_reply)
+                flat_comments.append(parsed_reply)
+
+            flat_comments.append(parsed_top)
+            parsed_top_with_replies = {**parsed_top, "replies": parsed_replies}
+            comments_tree.append(parsed_top_with_replies)
+
+        return {
+            "total_count": int(resp.get("count", len(raw_items))),
+            "current_level_count": int(resp.get("current_level_count", len(raw_items))),
+            "comments": comments_tree,
+            "flat_comments": flat_comments,
+        }

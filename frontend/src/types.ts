@@ -11,6 +11,31 @@ export interface CommunitySearchItem {
   is_verified: boolean;
 }
 
+export interface BackendCommentItem {
+  vk_comment_id: number;
+  parent_vk_comment_id?: number | null;
+  reply_to_vk_comment_id?: number | null;
+  from_id?: number | null;
+  author_name?: string | null;
+  text?: string | null;
+  published_at: string;
+  likes_count: number;
+  attachments?: Attachment[] | null;
+  thread_count?: number;
+  replies?: BackendCommentItem[];
+}
+
+export interface PaginatedComments {
+  post_id: number;
+  total_count: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+  added_count: number;
+  updated_count: number;
+  items: BackendCommentItem[];
+}
+
 export interface UserExtraList<T> {
   accessible?: boolean;
   error?: string | null;

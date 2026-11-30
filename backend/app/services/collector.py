@@ -2,9 +2,8 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.vk import Post, ScrapeRun, Source, UserFollower
+from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
 from app.scraper.vk_client import VkClient, VkScraperError
-
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -220,3 +219,54 @@ def run_collection(
     db.commit()
     db.refresh(run)
     return run
+
+def upsert_comments(
+    db: Session, post_id: int, comments_data: list[dict]
+) -> tuple[int, int]:
+    """Yorum ve alt yorumları (post_id, vk_comment_id) üzerinden ekler veya günceller."""
+    now = utcnow()
+    added = 0
+    updated = 0
+
+    for item in comments_data:
+        vk_comment_id = item["vk_comment_id"]
+        existing = (
+            db.query(Comment)
+            .filter(Comment.post_id == post_id, Comment.vk_comment_id == vk_comment_id)
+            .first()
+        )
+        if existing:
+            existing.parent_vk_comment_id = item.get("parent_vk_comment_id")
+            existing.reply_to_vk_comment_id = item.get("reply_to_vk_comment_id")
+            existing.reply_to_vk_user_id = item.get("reply_to_vk_user_id")
+            existing.from_id = item.get("from_id")
+            existing.author_name = item.get("author_name")
+            existing.text = item.get("text")
+            existing.published_at = item["published_at"]
+            existing.likes_count = item.get("likes_count", 0)
+            existing.attachments = item.get("attachments")
+            existing.thread_count = item.get("thread_count", 0)
+            existing.last_seen_at = now
+            updated += 1
+        else:
+            db.add(
+                Comment(
+                    post_id=post_id,
+                    vk_comment_id=vk_comment_id,
+                    parent_vk_comment_id=item.get("parent_vk_comment_id"),
+                    reply_to_vk_comment_id=item.get("reply_to_vk_comment_id"),
+                    reply_to_vk_user_id=item.get("reply_to_vk_user_id"),
+                    from_id=item.get("from_id"),
+                    author_name=item.get("author_name"),
+                    text=item.get("text"),
+                    published_at=item["published_at"],
+                    likes_count=item.get("likes_count", 0),
+                    attachments=item.get("attachments"),
+                    thread_count=item.get("thread_count", 0),
+                    first_seen_at=now,
+                    last_seen_at=now,
+                )
+            )
+            added += 1
+
+    return added, updated
