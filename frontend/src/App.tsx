@@ -12,7 +12,6 @@ import type {
   Source,
   SourceType,
   SubscriptionGroupEntry,
-  SubscriptionUserEntry,
   VideoEntry,
 } from "./types";
 import "./App.css";
@@ -71,6 +70,12 @@ export default function App() {
   const [engagement, setEngagement] = useState<PostEngagementData | null>(null);
   const [loadingEngagement, setLoadingEngagement] = useState(false);
   const [selectedUser, setSelectedUser] = useState<Source | null>(null);
+
+  const [showAllSubGroups, setShowAllSubGroups] = useState(false);
+
+  useEffect(() => {
+    setShowAllSubGroups(false);
+  }, [selectedUser?.id]);
 
   useEffect(() => {
     setFollowerSearch("");
@@ -373,6 +378,7 @@ export default function App() {
       setDbFollowersTotalPages(1);
       return;
     }
+    
 
     let cancelled = false;
     api
@@ -495,10 +501,10 @@ export default function App() {
     userExtras?.subscriptions?.groups_items?.length
       ? userExtras.subscriptions.groups_items
       : userExtras?.subscriptions?.groups_sample || [];
-  const subUserEntries: SubscriptionUserEntry[] =
-    userExtras?.subscriptions?.users_items?.length
-      ? userExtras.subscriptions.users_items
-      : userExtras?.subscriptions?.users_sample || [];
+  // const subUserEntries: SubscriptionUserEntry[] =
+  //   userExtras?.subscriptions?.users_items?.length
+  //     ? userExtras.subscriptions.users_items
+  //     : userExtras?.subscriptions?.users_sample || [];
   
   return (
     <div className="container">
@@ -1478,43 +1484,54 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Takip Edilen Topluluklar ve Kişiler */}
+                    {/* Takip Edilen Topluluklar */}
                     <div style={{ marginTop: "0.6rem" }}>
-                      <strong>Takip Edilen Topluluklar ({subGroupEntries.length}):</strong>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "0.5rem",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <strong>
+                          Takip Edilen Topluluklar ({userExtras.subscriptions?.groups_total ?? subGroupEntries.length}):
+                        </strong>
+                        {subGroupEntries.length > 10 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllSubGroups((v) => !v)}
+                            style={{ fontSize: "0.8rem", padding: "0.2rem 0.5rem" }}
+                          >
+                            {showAllSubGroups
+                              ? "Daralt (İlk 10)"
+                              : `Tümünü Göster (${subGroupEntries.length})`}
+                          </button>
+                        )}
+                      </div>
+
                       {subGroupEntries.length > 0 ? (
                         <div style={{ marginTop: "0.25rem" }}>
-                          {subGroupEntries.map((g, i) => (
-                            <span key={`${g.id}-${i}`}>
-                              {i > 0 ? ", " : ""}
-                              <a href={g.url} target="_blank" rel="noopener noreferrer">
-                                {g.name}
-                              </a>
-                              {g.members_count != null && (
-                                <span className="muted"> ({fmtNumber(g.members_count)})</span>
-                              )}
-                            </span>
-                          ))}
+                          {(showAllSubGroups ? subGroupEntries : subGroupEntries.slice(0, 10)).map(
+                            (g, i, arr) => (
+                              <span key={`${g.id}-${i}`}>
+                                {i > 0 ? ", " : ""}
+                                <a href={g.url} target="_blank" rel="noopener noreferrer">
+                                  {g.name}
+                                </a>
+                                {g.members_count != null && (
+                                  <span className="muted"> ({fmtNumber(g.members_count)})</span>
+                                )}
+                                {!showAllSubGroups &&
+                                  i === arr.length - 1 &&
+                                  subGroupEntries.length > 10 && <span className="muted">…</span>}
+                              </span>
+                            )
+                          )}
                         </div>
                       ) : (
                         <div className="muted">Takip edilen topluluk yok veya erişilemez</div>
-                      )}
-                    </div>
-
-                    <div style={{ marginTop: "0.5rem" }}>
-                      <strong>Takip Edilen Kişiler ({subUserEntries.length}):</strong>
-                      {subUserEntries.length > 0 ? (
-                        <div style={{ marginTop: "0.25rem" }}>
-                          {subUserEntries.map((su, i) => (
-                            <span key={`${su.id}-${i}`}>
-                              {i > 0 ? ", " : ""}
-                              <a href={su.url} target="_blank" rel="noopener noreferrer">
-                                {su.name}
-                              </a>
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="muted">Takip edilen kişi yok veya erişilemez</div>
                       )}
                     </div>
                   </>

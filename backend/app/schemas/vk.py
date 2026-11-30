@@ -11,7 +11,6 @@ class SourceCreate(BaseModel):
 class SourceUpdate(BaseModel):
     is_active: bool
 
-
 class SourceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

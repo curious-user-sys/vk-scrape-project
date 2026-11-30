@@ -337,7 +337,7 @@ class VkClient:
     def fetch_user_extras(self, user_id: int) -> dict:
         """Açık/kapalı profil için takipçi, fotoğraf ve video erişimini test edip özet veriyi çeker."""
         extras: dict = {}
-
+ 
         # 1. Takipçiler (sayfalı çekim, varsayılan en fazla 500 kayıt)
         try:
             follower_items: list[dict] = []
@@ -445,6 +445,9 @@ class VkClient:
         except VkScraperError as exc :
             extras["videos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
 
+        # 4. Abonelikler (Topluluklar)
+        extras["subscriptions"] = self.fetch_user_subscriptions_groups(user_id)
+
         return extras
 
     def fetch_wall_posts(self, vk_owner_id: int, limit: int = 100) -> list[dict]:
@@ -468,6 +471,79 @@ class VkClient:
                 break
 
         return collected
+
+    def fetch_user_subscriptions_groups(
+        self, user_id: int, max_items: int = 200, page_size: int = 100
+    ) -> dict:
+        """Açık bir kullanıcının üye/abone olduğu toplulukları sayfalı çeker."""
+        groups_list: list[dict] = []
+        total: int | None = None
+        offset = 0
+
+        try:
+            while len(groups_list) < max_items:
+                take = min(page_size, max_items - len(groups_list))
+                resp = self._call(
+                    "groups.get",
+                    {
+                        "user_id": int(user_id),
+                        "extended": 1,
+                        "fields": "members_count,activity,screen_name",
+                        "offset": offset,
+                        "count": take,
+                    },
+                )
+                if not isinstance(resp, dict):
+                    break
+
+                if total is None and resp.get("count") is not None:
+                    total = int(resp["count"])
+
+                items = resp.get("items") or []
+                if not items:
+                    break
+
+                for g in items:
+                    if not isinstance(g, dict) or g.get("id") is None:
+                        continue
+                    gid = int(g["id"])
+                    screen_name = g.get("screen_name")
+                    groups_list.append(
+                        {
+                            "id": gid,
+                            "name": g.get("name") or f"club{gid}",
+                            "screen_name": screen_name,
+                            "url": f"{VK_SITE}/{screen_name}" if screen_name else f"{VK_SITE}/club{gid}",
+                            "members_count": g.get("members_count"),
+                            "activity": g.get("activity"),
+                        }
+                    )
+
+                if len(items) < take or (total is not None and len(groups_list) >= total):
+                    break
+                offset += len(items)
+
+            return {
+                "accessible": True,
+                "groups_total": total if total is not None else len(groups_list),
+                "groups_items": groups_list,
+                "groups_sample": groups_list[:20],
+                "users_total": 0,
+                "users_items": [],
+                "users_sample": [],
+                "error": None,
+            }
+        except VkScraperError as exc:
+            return {
+                "accessible": False,
+                "groups_total": None,
+                "groups_items": [],
+                "groups_sample": [],
+                "users_total": None,
+                "users_items": [],
+                "users_sample": [],
+                "error": str(exc),
+            }
 
     @staticmethod
     def _parse_post(raw: dict, owner_id: int) -> dict:
