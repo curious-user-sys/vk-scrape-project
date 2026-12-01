@@ -28,6 +28,21 @@ const getInitialTheme = (): ThemeMode => {
   return "dark";
 };
 
+const getInitialPostLimit = (): number => {
+  try {
+    const saved = localStorage.getItem("vk_post_limit");
+    if (saved) {
+      const parsed = Number(saved);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 1000) {
+        return parsed;
+      }
+    }
+  } catch {
+    // depolama erişimi yoksa varsayılan 100 kullanılır
+  }
+  return 100;
+};
+
 const fmtDate = (iso?: string | number | null) => {
   if (iso === null || iso === undefined || iso === "") return "Erişilemez / Veri yok";
   const d =
@@ -81,7 +96,29 @@ export default function App() {
     setFollowerSearch("");
     setFollowerPage(1);
   }, [selectedUser?.id]);
+  
+  const [postLimit, setPostLimit] = useState<number>(getInitialPostLimit);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem("vk_post_limit", String(postLimit));
+    } catch {
+      // yoksay
+    }
+  }, [postLimit]);
+
+  const handleTriggerScrape = async () => {
+  setBanner(null);
+  const safeLimit = Math.min(1000, Math.max(1, Number(postLimit) || 100));
+  setPostLimit(safeLimit);
+  try {
+    const res = await api.triggerScrape(activeTab, safeLimit);
+    setBanner(res.message);
+    await loadOverviewAndSources();
+  } catch (err) {
+    setBanner(err instanceof Error ? err.message : "Toplama başlatılamadı.");
+  }
+  };
   // Kaynak ekleme ve canlı topluluk araması
   const [newRef, setNewRef] = useState("");
   const [sourceErr, setSourceErr] = useState<string | null>(null);
@@ -160,41 +197,35 @@ export default function App() {
     return () => clearInterval(timer);
   }, [overview?.is_running, activeTab, loadOverviewAndSources, loadPosts]);
 
-
-
-
-  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentsOpen, setCommentsOpen] = useState(true);
   const [commentsList, setCommentsList] = useState<BackendCommentItem[]>([]);
-  const [commentsPage, setCommentsPage] = useState(0);
-  const [commentsHasMore, setCommentsHasMore] = useState(false);
+  const [commentsPage, setCommentsPage] = useState(1);
+  const [commentsTotalPages, setCommentsTotalPages] = useState(1);
   const [commentsTotal, setCommentsTotal] = useState<number | null>(null);
   const [loadingComments, setLoadingComments] = useState(false);
   const [commentsError, setCommentsError] = useState<string | null>(null);
 
   const resetCommentState = () => {
-    setCommentsOpen(false);
+    setCommentsOpen(true);
     setCommentsList([]);
-    setCommentsPage(0);
-    setCommentsHasMore(false);
+    setCommentsPage(1);
+    setCommentsTotalPages(1);
     setCommentsTotal(null);
     setLoadingComments(false);
     setCommentsError(null);
   };
 
-  const fetchCommentsPage = async (postId: number, targetPage: number, append: boolean) => {
+  const fetchCommentsPage = async (postId: number, targetPage: number) => {
     setLoadingComments(true);
     setCommentsError(null);
     try {
       const res = await api.getPostComments(postId, targetPage, 10);
+      const size = res.page_size || 10;
+      const pages = res.total_count > 0 ? Math.ceil(res.total_count / size) : 1;
       setCommentsTotal(res.total_count);
       setCommentsPage(res.page);
-      setCommentsHasMore(res.has_more);
-      setCommentsList((prev) => {
-        if (!append) return res.items;
-        const existingIds = new Set(prev.map((c) => c.vk_comment_id));
-        const nextItems = res.items.filter((c) => !existingIds.has(c.vk_comment_id));
-        return [...prev, ...nextItems];
-      });
+      setCommentsTotalPages(pages);
+      setCommentsList(res.items);
     } catch (err) {
       setCommentsError(err instanceof Error ? err.message : "Yorumlar yüklenemedi.");
     } finally {
@@ -202,15 +233,10 @@ export default function App() {
     }
   };
 
-  const handleShowComments = async (postId: number) => {
-    setCommentsOpen(true);
-    await fetchCommentsPage(postId, 1, false);
-  };
-
-  const handleLoadMoreComments = async (postId: number) => {
-    await fetchCommentsPage(postId, commentsPage + 1, true);
-  };
-
+const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
+  if (targetPage < 1 || targetPage > commentsTotalPages) return;
+  await fetchCommentsPage(postId, targetPage);
+};
 
   // Topluluk sekmesinde yazarken canlı VK araması (350ms debounce)
   useEffect(() => {
@@ -347,16 +373,6 @@ export default function App() {
     await loadPosts();
   };
 
-  const handleTriggerScrape = async () => {
-    setBanner(null);
-    try {
-      const res = await api.triggerScrape(activeTab);
-      setBanner(res.message);
-      await loadOverviewAndSources();
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : "Toplama başlatılamadı.");
-    }
-  };
 
   const [followerSearch, setFollowerSearch] = useState("");
   const [onlyUnfollowed, setOnlyUnfollowed] = useState(false);
@@ -405,6 +421,7 @@ export default function App() {
       cancelled = true;
     };
   }, [selectedUser, followerSearch, onlyUnfollowed, followerPage]);
+  
 
   const openDetail = async (id: number) => {
     resetCommentState();
@@ -413,6 +430,13 @@ export default function App() {
     try {
       const detail = await api.getPostDetail(id);
       setSelectedPost(detail);
+
+      if (detail.comments_count > 0) {
+        void fetchCommentsPage(detail.id, 1);
+      } else {
+        setCommentsTotal(0);
+        setCommentsList([]);
+      }
 
       if (translateEnabled && detail.text && translations[detail.id] === undefined) {
         api
@@ -523,6 +547,25 @@ export default function App() {
           <p className="muted">VK toplulukları ve kişi profillerini toplama ve inceleme</p>
         </div>
         <div className="source-actions">
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.85rem" }}>
+            <span className="muted">Limit:</span>
+            <input
+              type="number"
+              min={1}
+              max={1000}
+              value={postLimit}
+              disabled={overview?.is_running}
+              onChange={(e) => setPostLimit(Number(e.target.value))}
+              style={{
+                width: 76,
+                padding: "0.45rem 0.5rem",
+                border: "1px solid var(--border-input)",
+                borderRadius: 6,
+                background: "var(--surface)",
+                color: "var(--text)",
+              }}
+            />
+          </label>
           <button
             type="button"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -967,7 +1010,7 @@ export default function App() {
             </div>
 
 
-            {/* Lazy Yorumlar (10'arlı + Alt Yorumlar) */}
+            {/* Yorumlar (Otomatik Yüklenen + Sunucu Taraflı Sayfalama + Alt Yorumlar) */}
             <div
               style={{
                 marginTop: "1rem",
@@ -992,173 +1035,171 @@ export default function App() {
                     ? `(${fmtNumber(commentsTotal, "0")})`
                     : selectedPost.comments_count
                     ? `(${fmtNumber(selectedPost.comments_count, "0")})`
-                    : ""}
+                    : "(0)"}
                 </strong>
-
-                {!commentsOpen && (
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={loadingComments}
-                    onClick={() => handleShowComments(selectedPost.id)}
-                  >
-                    {loadingComments ? "Yükleniyor..." : "Yorumları Göster"}
-                  </button>
-                )}
+                {loadingComments && <span className="muted">Yükleniyor...</span>}
               </div>
 
               {commentsError && <div className="error-text">{commentsError}</div>}
 
-              {commentsOpen && (
-                <>
-                  {commentsList.length > 0 ? (
-                    <div style={{ display: "grid", gap: "0.6rem" }}>
-                      {commentsList.map((cm) => (
+              {commentsOpen && !loadingComments && commentsList.length > 0 && (
+                <div style={{ display: "grid", gap: "0.6rem" }}>
+                  {commentsList.map((cm) => (
+                    <div
+                      key={cm.vk_comment_id}
+                      style={{
+                        padding: "0.6rem 0.75rem",
+                        border: "1px solid var(--border)",
+                        borderRadius: "8px",
+                        fontSize: "0.88rem",
+                        textAlign: "left",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          gap: "0.5rem",
+                        }}
+                      >
+                        <strong>
+                          {cm.author_name ||
+                            (cm.from_id ? `id${cm.from_id}` : "Bilinmeyen kullanıcı")}
+                        </strong>
+                        <span className="muted">{fmtDate(cm.published_at)}</span>
+                      </div>
+
+                      {cm.text && (
+                        <div style={{ marginTop: "0.3rem", whiteSpace: "pre-wrap" }}>
+                          {cm.text}
+                        </div>
+                      )}
+
+                      {cm.attachments && cm.attachments.length > 0 && (
+                        <div className="attachments" style={{ marginTop: "0.4rem" }}>
+                          {cm.attachments.map((att, aIdx) => (
+                            <div key={aIdx} className="attachment-item">
+                              {att.type === "photo" && att.url ? (
+                                <img
+                                  src={att.url}
+                                  alt="Yorum eki"
+                                  style={{ maxWidth: 220, borderRadius: 6 }}
+                                />
+                              ) : att.url ? (
+                                <a
+                                  href={att.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  [{att.type}] {att.title || att.url}
+                                </a>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div
+                        className="muted"
+                        style={{ fontSize: "0.8rem", marginTop: "0.25rem" }}
+                      >
+                        Beğeni: {cm.likes_count}
+                        {cm.thread_count ? ` · ${cm.thread_count} alt yanıt` : ""}
+                      </div>
+
+                      {/* Alt Yorumlar (Thread / Replies) */}
+                      {cm.replies && cm.replies.length > 0 && (
                         <div
-                          key={cm.vk_comment_id}
                           style={{
-                            padding: "0.6rem 0.75rem",
-                            border: "1px solid var(--border)",
-                            borderRadius: "8px",
-                            fontSize: "0.88rem",
-                            textAlign: "left",
+                            marginTop: "0.55rem",
+                            paddingLeft: "0.85rem",
+                            borderLeft: "2px solid var(--accent-border)",
+                            display: "grid",
+                            gap: "0.45rem",
                           }}
                         >
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              gap: "0.5rem",
-                            }}
-                          >
-                            <strong>
-                              {cm.author_name ||
-                                (cm.from_id ? `id${cm.from_id}` : "Bilinmeyen kullanıcı")}
-                            </strong>
-                            <span className="muted">{fmtDate(cm.published_at)}</span>
-                          </div>
-
-                          {cm.text && (
-                            <div style={{ marginTop: "0.3rem", whiteSpace: "pre-wrap" }}>
-                              {cm.text}
-                            </div>
-                          )}
-
-                          {cm.attachments && cm.attachments.length > 0 && (
-                            <div className="attachments" style={{ marginTop: "0.4rem" }}>
-                              {cm.attachments.map((att, aIdx) => (
-                                <div key={aIdx} className="attachment-item">
-                                  {att.type === "photo" && att.url ? (
-                                    <img
-                                      src={att.url}
-                                      alt="Yorum eki"
-                                      style={{ maxWidth: 220, borderRadius: 6 }}
-                                    />
-                                  ) : att.url ? (
-                                    <a
-                                      href={att.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                    >
-                                      [{att.type}] {att.title || att.url}
-                                    </a>
-                                  ) : null}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-
-                          <div
-                            className="muted"
-                            style={{ fontSize: "0.8rem", marginTop: "0.25rem" }}
-                          >
-                            Beğeni: {cm.likes_count}
-                            {cm.thread_count ? ` · ${cm.thread_count} alt yanıt` : ""}
-                          </div>
-
-                          {/* Alt Yorumlar (Thread / Replies) */}
-                          {cm.replies && cm.replies.length > 0 && (
+                          {cm.replies.map((rep) => (
                             <div
+                              key={rep.vk_comment_id}
                               style={{
-                                marginTop: "0.55rem",
-                                paddingLeft: "0.85rem",
-                                borderLeft: "2px solid var(--accent-border)",
-                                display: "grid",
-                                gap: "0.45rem",
+                                padding: "0.45rem 0.65rem",
+                                background: "var(--bg)",
+                                color: "var(--text)",
+                                border: "1px solid var(--border)",
+                                borderRadius: "6px",
+                                fontSize: "0.84rem",
                               }}
                             >
-                              {cm.replies.map((rep) => (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  gap: "0.5rem",
+                                }}
+                              >
+                                <strong>
+                                  {rep.author_name ||
+                                    (rep.from_id
+                                      ? `id${rep.from_id}`
+                                      : "Bilinmeyen kullanıcı")}
+                                </strong>
+                                <span className="muted">
+                                  {fmtDate(rep.published_at)}
+                                </span>
+                              </div>
+                              {rep.text && (
                                 <div
-                                  key={rep.vk_comment_id}
                                   style={{
-                                    padding: "0.45rem 0.65rem",
-                                    background: "var(--bg)",
-                                    color: "var(--text)",
-                                    border: "1px solid var(--border)",
-                                    borderRadius: "6px",
-                                    fontSize: "0.84rem",
+                                    marginTop: "0.2rem",
+                                    whiteSpace: "pre-wrap",
                                   }}
                                 >
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      justifyContent: "space-between",
-                                      gap: "0.5rem",
-                                    }}
-                                  >
-                                    <strong>
-                                      {rep.author_name ||
-                                        (rep.from_id
-                                          ? `id${rep.from_id}`
-                                          : "Bilinmeyen kullanıcı")}
-                                    </strong>
-                                    <span className="muted">
-                                      {fmtDate(rep.published_at)}
-                                    </span>
-                                  </div>
-                                  {rep.text && (
-                                    <div
-                                      style={{
-                                        marginTop: "0.2rem",
-                                        whiteSpace: "pre-wrap",
-                                      }}
-                                    >
-                                      {rep.text}
-                                    </div>
-                                  )}
-                                  <div
-                                    className="muted"
-                                    style={{ fontSize: "0.78rem", marginTop: "0.2rem" }}
-                                  >
-                                    Beğeni: {rep.likes_count}
-                                  </div>
+                                  {rep.text}
                                 </div>
-                              ))}
+                              )}
+                              <div
+                                className="muted"
+                                style={{ fontSize: "0.78rem", marginTop: "0.2rem" }}
+                              >
+                                Beğeni: {rep.likes_count}
+                              </div>
                             </div>
-                          )}
+                          ))}
                         </div>
-                      ))}
+                      )}
                     </div>
-                  ) : (
-                    !loadingComments && (
-                      <div className="muted">Bu gönderi için yorum bulunamadı.</div>
-                    )
-                  )}
+                  ))}
+                </div>
+              )}
 
-                  {commentsHasMore && (
-                    <div>
-                      <button
-                        type="button"
-                        disabled={loadingComments}
-                        onClick={() => handleLoadMoreComments(selectedPost.id)}
-                      >
-                        {loadingComments
-                          ? "Yükleniyor..."
-                          : "Daha Fazla Yorum Göster (10)"}
-                      </button>
-                    </div>
-                  )}
-                </>
+              {commentsOpen && !loadingComments && commentsList.length === 0 && !commentsError && (
+                <div className="muted">Bu gönderi için yorum bulunamadı.</div>
+              )}
+
+              {commentsOpen && commentsTotalPages > 1 && (
+                <div className="pagination" style={{ marginTop: "0.5rem" }}>
+                  <button
+                    type="button"
+                    disabled={loadingComments || commentsPage <= 1}
+                    onClick={() =>
+                      handleGoToCommentsPage(selectedPost.id, commentsPage - 1)
+                    }
+                  >
+                    Önceki
+                  </button>
+                  <span>
+                    Sayfa {commentsPage} / {commentsTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loadingComments || commentsPage >= commentsTotalPages}
+                    onClick={() =>
+                      handleGoToCommentsPage(selectedPost.id, commentsPage + 1)
+                    }
+                  >
+                    Sonraki
+                  </button>
+                </div>
               )}
             </div>
 
