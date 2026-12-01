@@ -4,10 +4,52 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
 from app.scraper.vk_client import VkClient, VkScraperError
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import ObjectDeletedError
+import threading
+
+_active_run_id: int | None = None
+_active_stop_event: threading.Event | None = None
+_state_lock = threading.Lock()
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
+def is_stop_requested(stop_event: threading.Event | None = None) -> bool:
+    if stop_event is not None and stop_event.is_set():
+        return True
+    with _state_lock:
+        return bool(_active_stop_event is not None and _active_stop_event.is_set())
+
+
+def request_stop_collection(db: Session) -> dict:
+    with _state_lock:
+        ev = _active_stop_event
+        run_id = _active_run_id
+
+    if ev is not None:
+        ev.set()
+        return {"stopped": True, "run_id": run_id, "message": "Durdurma sinyali gönderildi."}
+
+    stale_run = (
+        db.query(ScrapeRun)
+        .filter(ScrapeRun.status == "running")
+        .order_by(ScrapeRun.id.desc())
+        .first()
+    )
+    if stale_run:
+        stale_run.finished_at = utcnow()
+        stale_run.status = "partial"
+        note = "Kullanıcı tarafından yarıda kesildi."
+        stale_run.error_summary = (
+            f"{stale_run.error_summary}\n{note}".strip()
+            if stale_run.error_summary
+            else note
+        )
+        db.commit()
+        return {"stopped": True, "run_id": stale_run.id, "message": "Asılı kalan tarama kaydı kapatıldı."}
+
+    return {"stopped": False, "run_id": None, "message": "Durdurulacak aktif toplama"}
 
 def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[int, int]:
     """Gönderileri (source_id, vk_post_id) üzerinden ekler veya günceller."""
@@ -61,6 +103,7 @@ def sync_user_followers(
     vk_client: VkClient,
     max_pages: int = 10,
     page_size: int = 200,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Takipçileri sayfalı çeker, DB'ye yazar ve listeden düşenleri unfollowed_at ile işaretler."""
     now = utcnow()
@@ -69,6 +112,9 @@ def sync_user_followers(
     offset = 0
 
     for _ in range(max_pages):
+        if stop_event is not None and stop_event.is_set():
+            break
+
         total_reported, batch = vk_client.fetch_all_followers_page(
             source.vk_owner_id, offset=offset, count=page_size
         )
@@ -148,77 +194,130 @@ def run_collection(
     limit: int | None = None,
     source_type: str | None = None,
     client: VkClient | None = None,
+    stop_event: threading.Event | None = None,
 ) -> ScrapeRun:
     """Aktif kaynakları tarar ve özeti scrape_runs tablosuna yazar."""
+    global _active_run_id, _active_stop_event
+
     post_limit = limit or settings.default_post_limit
     vk_client = client or VkClient()
+    active_event = stop_event or threading.Event()
 
     run = ScrapeRun(started_at=utcnow(), status="running", added_count=0, updated_count=0)
     db.add(run)
     db.commit()
     db.refresh(run)
 
-    q = db.query(Source).filter(Source.is_active.is_(True))
-    if source_type in ("community", "user"):
-        q = q.filter(Source.source_type == source_type)
-    sources = q.all()
+    with _state_lock:
+        _active_run_id = run.id
+        _active_stop_event = active_event
 
     errors: list[str] = []
     total_added = 0
     total_updated = 0
+    was_stopped = False
 
-    for source in sources:
-        try:
-            if source.source_type == "user":
-                fresh = vk_client.resolve_user(str(source.vk_owner_id))
-                extras = vk_client.fetch_user_extras(source.vk_owner_id)
+    try:
+        q = db.query(Source).filter(Source.is_active.is_(True))
+        if source_type in ("community", "user"):
+            q = q.filter(Source.source_type == source_type)
+        sources = q.all()
 
-                try:
-                    extras["followers"] = sync_user_followers(db, source, vk_client)
-                except VkScraperError as exc:
-                    extras["followers"] = {
-                        "accessible": False,
-                        "total": None,
-                        "sample": [],
-                        "error": str(exc),
-                    }
+        for source in sources:
+            if active_event.is_set():
+                was_stopped = True
+                break
 
-                profile_data = dict(fresh["profile_data"] or {})
-                profile_data["extras"] = extras
+            source_id = source.id
+            source_owner_id = source.vk_owner_id
+            source_label = f"{source.title} ({source_owner_id})"
 
-                source.title = fresh["title"]
-                source.screen_name = fresh["screen_name"]
-                source.is_closed = fresh["is_closed"]
-                source.profile_data = profile_data
-                db.commit()
+            if db.query(Source.id).filter(Source.id == source_id).first() is None:
+                continue
 
-                if source.is_closed:
+            try:
+                if source.source_type == "user":
+                    fresh = vk_client.resolve_user(str(source_owner_id))
+                    if active_event.is_set():
+                        was_stopped = True
+                        break
+
+                    extras = vk_client.fetch_user_extras(source_owner_id)
+                    if active_event.is_set():
+                        was_stopped = True
+                        break
+
+                    try:
+                        extras["followers"] = sync_user_followers(
+                            db, source, vk_client, stop_event=active_event
+                        )
+                    except VkScraperError as exc:
+                        extras["followers"] = {
+                            "accessible": False,
+                            "total": None,
+                            "sample": [],
+                            "error": str(exc),
+                        }
+
+                    if active_event.is_set():
+                        was_stopped = True
+                        break
+
+                    if db.query(Source.id).filter(Source.id == source_id).first() is None:
+                        db.rollback()
+                        continue
+
+                    profile_data = dict(fresh["profile_data"] or {})
+                    profile_data["extras"] = extras
+
+                    source.title = fresh["title"]
+                    source.screen_name = fresh["screen_name"]
+                    source.is_closed = fresh["is_closed"]
+                    source.profile_data = profile_data
+                    db.commit()
+
+                    if source.is_closed:
+                        continue
+
+                if active_event.is_set():
+                    was_stopped = True
+                    break
+
+                if db.query(Source.id).filter(Source.id == source_id).first() is None:
                     continue
 
-            posts_data = vk_client.fetch_wall_posts(source.vk_owner_id, limit=post_limit)
-            added, updated = upsert_posts(db, source.id, posts_data)
-            db.commit()
-            total_added += added
-            total_updated += updated
-        except Exception as exc:
-            db.rollback()
-            errors.append(f"{source.title} ({source.vk_owner_id}): {exc}")
+                posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
+                added, updated = upsert_posts(db, source_id, posts_data)
+                db.commit()
+                total_added += added
+                total_updated += updated
+            except Exception as exc:
+                db.rollback()
+                errors.append(f"{source_label}: {exc}")
 
-    run.finished_at = utcnow()
-    run.added_count = total_added
-    run.updated_count = total_updated
-    run.error_summary = "\n".join(errors) if errors else None
+        if was_stopped:
+            errors.append("Toplama kullanıcı tarafından durduruldu.")
 
-    if not errors:
-        run.status = "completed"
-    elif sources and len(errors) < len(sources):
-        run.status = "partial"
-    else:
-        run.status = "failed"
+        run.finished_at = utcnow()
+        run.added_count = total_added
+        run.updated_count = total_updated
+        run.error_summary = "\n".join(errors) if errors else None
 
-    db.commit()
-    db.refresh(run)
-    return run
+        if was_stopped or (errors and (total_added > 0 or total_updated > 0 or len(errors) < len(sources))):
+            run.status = "partial"
+        elif not errors:
+            run.status = "completed"
+        else:
+            run.status = "failed"
+
+        db.commit()
+        db.refresh(run)
+        return run
+    finally:
+        with _state_lock:
+            if _active_run_id == run.id:
+                _active_run_id = None
+                _active_stop_event = None
 
 def upsert_comments(
     db: Session, post_id: int, comments_data: list[dict]

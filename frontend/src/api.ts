@@ -74,6 +74,12 @@ async function callVkDirect<T>(
 }
 
 export const api = {
+
+  stopScrape: () =>
+    request<{ stopped: boolean; run_id: number | null; message: string }>(
+      "/api/scrape/stop",
+      { method: "POST" }
+    ),
   getOverview: (source_type?: SourceType) => {
     const qs = source_type ? `?source_type=${source_type}` : "";
     return request<Overview>(`/api/overview${qs}`);

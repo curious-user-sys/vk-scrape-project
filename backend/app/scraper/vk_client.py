@@ -548,23 +548,64 @@ class VkClient:
     @staticmethod
     def _parse_post(raw: dict, owner_id: int) -> dict:
         post_id = int(raw["id"])
-        raw_text = raw.get("text")
-        clean_text = html_lib.unescape(raw_text).strip() if isinstance(raw_text, str) else None
+
+        copy_history = raw.get("copy_history") or []
+        repost = (
+            copy_history[0]
+            if isinstance(copy_history, list) and copy_history and isinstance(copy_history[0], dict)
+            else None
+        )
+
+        own_text = raw.get("text")
+        repost_text = repost.get("text") if repost else None
+        chosen_text = (
+            own_text
+            if isinstance(own_text, str) and own_text.strip()
+            else repost_text
+        )
+        clean_text = html_lib.unescape(chosen_text).strip() if isinstance(chosen_text, str) else None
+
         ts = raw.get("date")
-        published_at = datetime.fromtimestamp(int(ts), tz=timezone.utc) if ts else datetime.now(timezone.utc)
+        published_at = (
+            datetime.fromtimestamp(int(ts), tz=timezone.utc)
+            if ts
+            else datetime.now(timezone.utc)
+        )
+
+        raw_attachments = raw.get("attachments")
+        if not raw_attachments and repost:
+            raw_attachments = repost.get("attachments") or []
 
         attachments = []
-        for att in raw.get("attachments") or []:
-            att_type = att.get("type")
+        for att in raw_attachments or []:
+            att_type = att.get("type") if isinstance(att, dict) else None
             body = att.get(att_type) if isinstance(att, dict) and att_type else None
             if not isinstance(body, dict):
                 continue
+
             item = {"type": att_type}
             if att_type == "photo":
+                orig = body.get("orig_photo") or {}
                 sizes = body.get("sizes") or []
-                if sizes:
-                    best = max(sizes, key=lambda s: (s.get("width", 0), s.get("height", 0)))
-                    item["url"] = best.get("url")
+
+                photo_url = orig.get("url") if isinstance(orig, dict) else None
+                if not photo_url and sizes:
+                    base_item = next(
+                        (s for s in sizes if isinstance(s, dict) and s.get("type") == "base" and s.get("url")),
+                        None,
+                    )
+                    if base_item:
+                        photo_url = base_item.get("url")
+                    else:
+                        best = max(
+                            (s for s in sizes if isinstance(s, dict) and s.get("url")),
+                            key=lambda s: (s.get("width", 0) or 0) * (s.get("height", 0) or 0),
+                            default={},
+                        )
+                        photo_url = best.get("url")
+
+                if photo_url:
+                    item["url"] = photo_url
             elif att_type == "link":
                 item["url"] = body.get("url")
                 item["title"] = body.get("title")
@@ -574,6 +615,7 @@ class VkClient:
             elif att_type == "doc":
                 item["title"] = body.get("title")
                 item["url"] = body.get("url")
+
             attachments.append(item)
 
         return {

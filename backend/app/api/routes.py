@@ -29,15 +29,17 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 from app.models.vk import Post, ScrapeRun, Source, UserFollower
-
+import threading
+from app.services.collector import request_stop_collection, run_collection, upsert_comments
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
-
+_bg_stop_event = threading.Event()
 
 def _run_collection_bg(limit: int | None, source_type: str | None) -> None:
+    _bg_stop_event.clear()
     db = SessionLocal()
     try:
-        run_collection(db, limit=limit, source_type=source_type)
+        run_collection(db, limit=limit, source_type=source_type, stop_event=_bg_stop_event)
     finally:
         db.close()
 
@@ -144,6 +146,9 @@ def trigger_scrape(
 def list_scrape_runs(limit: int = Query(default=20, ge=1, le=100), db: Session = Depends(get_db)):
     return db.query(ScrapeRun).order_by(desc(ScrapeRun.started_at)).limit(limit).all()
 
+@router.post("/scrape/stop")
+def stop_scrape(db: Session = Depends(get_db)):
+    return request_stop_collection(db)
 
 # ---- Gönderiler ----
 
@@ -447,3 +452,4 @@ def get_post_comments(
         updated_count=updated,
         items=fetched["comments"],
     )
+

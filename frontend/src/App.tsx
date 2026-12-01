@@ -492,7 +492,16 @@ export default function App() {
     const num = block.total ?? block.count ?? null;
     return `Erişilebilir (${fmtNumber(num, "0")})`;
   };
-
+  const handleStopScrape = async () => {
+    setBanner(null);
+    try {
+      const res = await api.stopScrape();
+      setBanner(res.message);
+      await loadOverviewAndSources();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : "Toplama durdurulamadı.");
+    }
+  };
   const userProfile = selectedUser?.profile_data ?? null;
   const userExtras = userProfile?.extras ?? null;
   const photoEntries: PhotoEntry[] = getListEntries(userExtras?.photos);
@@ -544,8 +553,13 @@ export default function App() {
               ? "Toplama Devam Ediyor..."
               : activeTab === "community"
               ? "Aktif Toplulukları Topla"
-              : "Aktif Kişileri Topla"}
+              : "Aktif Kişileri Topla"}             
           </button>
+          {overview?.is_running && (
+            <button type="button" className="btn-danger" onClick={handleStopScrape}>
+              Toplamayı Durdur
+            </button>
+          )}
         </div>
       </header>
 
