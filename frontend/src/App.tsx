@@ -176,6 +176,10 @@ export default function App() {
   }, [activeTab, q, sourceId, dateFrom, dateTo, sort, page]);
 
   useEffect(() => {
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}, [page]);
+
+  useEffect(() => {
     loadOverviewAndSources().catch((e) => setBanner(e.message));
   }, [loadOverviewAndSources]);
 
@@ -747,30 +751,45 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
                     <img src={s.profile_data.photo} alt={s.title} className="avatar" />
                   )}
                   <div>
-                    <strong>
-                      {s.title} {s.profile_data?.is_verified ? "✓" : ""}
-                    </strong>{" "}
-                    <a href={s.url} target="_blank" rel="noopener noreferrer">
-                      ({s.screen_name || (activeTab === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)})
-                    </a>
-                    {srcPostCount !== null && (
-                      <span className="muted"> · {srcPostCount} gönderi</span>
-                    )}
-                    {activeTab === "user" && (
-                      <span className="muted">
-                        {" "}
-                        ·{" "}
-                        <span className={s.profile_data?.is_online ? "badge-online" : "badge-offline"}>
-                          {s.profile_data?.is_online ? "Çevrimiçi" : "Çevrimdışı"}
-                        </span>{" "}
-                        · {s.is_closed ? "Kapalı Profil" : "Açık Profil"}
-                        {s.profile_data?.sex ? ` · ${s.profile_data.sex}` : ""}
-                        {s.profile_data?.city ? ` · ${s.profile_data.city}` : ""}
-                        {s.profile_data?.followers_count != null
-                          ? ` · ${s.profile_data.followers_count.toLocaleString("tr-TR")} takipçi`
-                          : ""}
-                      </span>
-                    )}
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
+                      <strong>
+                        {s.title} {s.profile_data?.is_verified ? "✓" : ""}
+                      </strong>
+                      <a href={s.url} target="_blank" rel="noopener noreferrer">
+                        ({s.screen_name || (activeTab === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)})
+                      </a>
+                    </div>
+
+                    <div className="source-meta">
+                      {srcPostCount !== null && (
+                        <span className="meta-chip">{srcPostCount} gönderi</span>
+                      )}
+                      {activeTab === "user" && (
+                        <>
+                          <span
+                            className={`meta-chip ${
+                              s.profile_data?.is_online ? "badge-online" : "badge-offline"
+                            }`}
+                          >
+                            {s.profile_data?.is_online ? "Çevrimiçi" : "Çevrimdışı"}
+                          </span>
+                          <span className="meta-chip">
+                            {s.is_closed ? "Kapalı Profil" : "Açık Profil"}
+                          </span>
+                          {s.profile_data?.sex && (
+                            <span className="meta-chip">{s.profile_data.sex}</span>
+                          )}
+                          {s.profile_data?.city && (
+                            <span className="meta-chip">{s.profile_data.city}</span>
+                          )}
+                          {s.profile_data?.followers_count != null && (
+                            <span className="meta-chip">
+                              {s.profile_data.followers_count.toLocaleString("tr-TR")} takipçi
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
                 </div>
                 <div className="source-actions">
@@ -879,7 +898,7 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
               Önceki
             </button>
             <span>
-              Sayfa {posts.page} / {posts.total_pages}
+              Sayfa {page} / {posts.total_pages}
             </span>
             <button disabled={page >= posts.total_pages} onClick={() => setPage((p) => p + 1)}>
               Sonraki
