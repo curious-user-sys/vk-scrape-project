@@ -77,12 +77,13 @@ VK (`vk.com` / `vk.ru`) üzerindeki topluluklardan ve kişi profillerinden (aç�
 
 ---
 
-## Hızlı Kurulum ve Çalıştırma (Linux)
+## Kurulum ve Çalıştırma
 
-### 1. Repoyu İndir
+### 1. Repoyu Klonla
+
 ```bash
-git clone <REPO_URL>
-cd vk-scrape
+git clone https://github.com/curious-user-sys/vk-scrape-project
+cd vk-scrape-project
 
 ```
 
@@ -95,12 +96,10 @@ sudo -u postgres psql -c "CREATE DATABASE vk_scrape OWNER vkuser;"
 
 ```
 
-### 3. Backend'i Kur ve Çalıştır
-
-Yeni bir terminal aç:
+### 3. Backend Kurulumu, Migration ve Seed
 
 ```bash
-cd vk-scrape/backend
+cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -108,49 +107,42 @@ pip install -r requirements.txt
 
 cp .env.example .env
 alembic upgrade head
+
+```bash
+PYTHONPATH=. python scripts/seed.py
+
+```
+
+### 4. Backend'i Başlat
+
+```bash
 uvicorn app.main:app --reload --port 8000
 
 ```
 
-* Backend adresi: `http://localhost:8000`
-* Swagger API dokümantasyonu: `http://localhost:8000/docs`
+* API adresi: `http://localhost:8000`
+* OpenAPI / Swagger dokümantasyonu: `http://localhost:8000/docs`
 
-### 4. Frontend'i Kur ve Çalıştır
+### 5. Frontend Kurulumu ve Başlatılması
 
-Başka bir terminal aç:
+Başka bir terminalde `frontend` dizinine geç:
 
 ```bash
-cd vk-scrape/frontend
+cd frontend
 cp .env.example .env
 npm install
 npm run dev
 
 ```
 
-* Web arayüzü adresi: `http://localhost:5173`
+* Arayüz adresi: `http://localhost:5173`
 
 ---
 
-## Kullanım Özeti
+## Testlerin Çalıştırılması
 
-1. **Topluluk / Kişi Geçişi:** Üstteki **Topluluklar** ve **Kişiler** sekmeleriyle istatistikleri, kaynakları ve gönderileri ayrı ayrı görüntüleyebilirsin.
-2. **Kaynak Ekleme ve Canlı Arama:**
-* **Topluluklar** sekmesinde isim yazarak canlı arama sonuçlarından seçebilir veya VK topluluk URL'si/kimliği girebilirsin.
-* **Kişiler** sekmesinde profil URL'si, kullanıcı adı (`screen_name`) veya sayısal ID (`id1`, `durov`, `https://vk.com/durov`) ile kişi ekleyebilirsin.
+Birim ve API testlerini çalıştırmak için (`backend` dizininde, sanal ortam aktifken):
 
-
-3. **Veri Toplama:** Sağ üstteki **Aktif Toplulukları Topla** veya **Aktif Kişileri Topla** butonu toplama işlemini arka planda başlatır.
-4. **Filtreleme ve Detay:** Gönderilerde metin araması, kaynak filtresi, tarih aralığı ve sıralama yapabilir; **Detay** ile tam metin ve ekleri, **Profil & Ek Veriler** ile kişi profil detaylarını ve erişilebilen takipçi/fotoğraf/video/abonelik bilgilerini inceleyebilirsin.
-5. **Türkçe Çeviri:** Üst bardaki **TR Çeviri** anahtarıyla yalnızca mevcut sayfadaki gönderi içeriklerini Türkçeye çevirebilir, **Çeviriyi İptal Et** ile işlemi durdurabilir ve anahtarı kapatarak orijinal metne dönebilirsin.
-
----
-
-## Sık Karşılaşılan Durumlar
-
-* **409 Conflict (`/api/scrape/run`):** Arka planda devam eden bir toplama işlemi varken tekrar tetiklendiğinde döner; mevcut tarama bitince tekrar çalıştırılabilir.
-* **Kapalı Profiller (`is_closed: true`):** Gizli profillerde duvar gönderileri ve özel listeler VK gizlilik kuralları gereği erişime kapalıdır; yalnızca açık profil meta verileri kaydedilir.
-* **Port Çakışması:** `8000` (backend) veya `5173` (frontend) portları doluysa ilgili süreci kapatıp veya port parametresi vererek yeniden başlatabilirsin.
-
-```
-
-```
+```bash
+cd ./backend
+pytest
