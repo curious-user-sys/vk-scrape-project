@@ -58,13 +58,180 @@ const fmtNumber = (val?: number | null, fallback = "Erişilemez / Veri yok") => 
   return Number(val).toLocaleString("tr-TR");
 };
 
-const fmtFieldText = (val?: string | number | string[] | null, fallback = "Erişilemez / Veri yok") => {
-  if (val === null || val === undefined) return fallback;
-  if (Array.isArray(val)) {
-    return val.length > 0 ? val.join(" | ") : "Veri yok";
+const ExpandableText = ({ text, limit = 140 }: { text: string; limit?: number }) => {
+  const [expanded, setExpanded] = useState(false);
+
+  if (text.length <= limit) {
+    return <span>{text}</span>;
   }
+
+  return (
+    <span>
+      {expanded ? text : `${text.slice(0, limit).trimEnd()}…`}{" "}
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        style={{
+          background: "none",
+          border: "none",
+          padding: 0,
+          color: "var(--link, #3b82f6)",
+          cursor: "pointer",
+          fontSize: "0.82rem",
+          textDecoration: "underline",
+        }}
+      >
+        {expanded ? "Daralt" : "Genişlet"}
+      </button>
+    </span>
+  );
+};
+
+const hasMeaningfulValue = (val: FieldInput): boolean => {
+  if (val === null || val === undefined) return false;
+  if (typeof val === "boolean") return true;
+  if (typeof val === "number") return !Number.isNaN(val);
+  if (typeof val === "string") return val.trim().length > 0;
+  if (Array.isArray(val)) {
+    return val.some((item) => hasMeaningfulValue(item as FieldInput));
+  }
+  if (typeof val === "object") {
+    return Object.values(val).some((v) => hasMeaningfulValue(v as FieldInput));
+  }
+  return false;
+};
+
+type FieldInput =
+  | string
+  | number
+  | boolean
+  | Record<string, unknown>
+  | Array<string | number | boolean | Record<string, unknown> | unknown>
+  | unknown
+  | null
+  | undefined;
+  
+const formatObjItem = (obj: Record<string, unknown>): string => {
+  const priorityKeys = [
+    "display",
+    "name",
+    "title",
+    "position",
+    "company",
+    "unit",
+    "school_name",
+    "faculty_name",
+    "type",
+    "id",
+    "user_id",
+    "group_id",
+  ];
+  const parts: string[] = [];
+
+  if (typeof obj.display === "string" && obj.display.trim().length > 0) {
+  return obj.display.trim();
+  }
+  
+  for (const key of priorityKeys) {
+    const v = obj[key];
+    if (v !== null && v !== undefined && String(v).trim() !== "") {
+      parts.push(String(v).trim());
+    }
+  }
+
+  // Yıl / tarih aralığı varsa ekle
+  const years = [obj.from, obj.to, obj.year, obj.graduation]
+    .filter((y) => y !== null && y !== undefined && String(y).trim() !== "")
+    .map(String);
+  if (years.length > 0) {
+    parts.push(years.join("-"));
+  }
+
+  if (parts.length > 0) {
+    // Tekrarlayan parçaları temizle
+    return Array.from(new Set(parts)).join(" · ");
+  }
+
+const fallbackEntries = Object.entries(obj)
+    .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+    .map(([k, v]) => {
+      if (Array.isArray(v)) {
+        const items = v
+          .map((el) =>
+            el && typeof el === "object"
+              ? String(
+                  (el as Record<string, unknown>).native_name ??
+                    (el as Record<string, unknown>).name ??
+                    (el as Record<string, unknown>).title ??
+                    JSON.stringify(el)
+                )
+              : String(el)
+          )
+          .filter(Boolean);
+        return `${k}: ${items.join(", ")}`;
+      }
+      if (typeof v === "object") {
+        const inner = v as Record<string, unknown>;
+        const label = inner.native_name ?? inner.name ?? inner.title;
+        return `${k}: ${label ? String(label) : JSON.stringify(v)}`;
+      }
+      return `${k}: ${String(v)}`;
+    });
+
+  return fallbackEntries.join(", ");
+};
+
+const fmtFieldText = (val?: FieldInput, fallback = "Erişilemez / Veri yok"): string => {
+  if (val === null || val === undefined) return fallback;
+
+  if (Array.isArray(val)) {
+    if (val.length === 0) return fallback;
+
+    const formattedItems = val
+      .map((item) => {
+        if (item === null || item === undefined) return "";
+        if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
+          return String(item).trim();
+        }
+        if (typeof item === "object") {
+          return formatObjItem(item as Record<string, unknown>);
+        }
+        return String(item).trim();
+      })
+      .filter((s) => s.length > 0);
+
+    return formattedItems.length > 0 ? formattedItems.join(" | ") : "Veri yok";
+  }
+
+  if (typeof val === "object") {
+    const objText = formatObjItem(val as Record<string, unknown>);
+    return objText.length > 0 ? objText : fallback;
+  }
+
   const str = String(val).trim();
   return str.length > 0 ? str : fallback;
+};
+
+interface ProfileFieldRowProps {
+  label: string;
+  value: FieldInput;
+  showEmpty: boolean;
+  customRender?: React.ReactNode;
+}
+
+const ProfileFieldRow = ({ label, value, showEmpty, customRender }: ProfileFieldRowProps) => {
+  const hasValue = customRender !== undefined ? Boolean(customRender) : hasMeaningfulValue(value);
+
+  if (!hasValue && !showEmpty) {
+    return null;
+  }
+
+  return (
+    <div>
+      <strong>{label}:</strong>{" "}
+      {customRender !== undefined ? customRender : fmtFieldText(value, "")}
+    </div>
+  );
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -75,6 +242,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 export default function App() {
+  const [showEmptyFields, setShowEmptyFields] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [activeTab, setActiveTab] = useState<SourceType>("community");
 
@@ -1272,53 +1440,111 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
                 ? "Kapalı Profil (yalnızca açık meta veriler erişilebilir)"
                 : "Açık Profil"}
             </p>
+            
+            <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: "0.5rem",
+            }}
+          >
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.4rem",
+                fontSize: "0.85rem",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showEmptyFields}
+                onChange={(e) => setShowEmptyFields(e.target.checked)}
+              />
+              Erişilemeyen / boş alanları göster ({showEmptyFields ? "Açık" : "Kapalı"})
+            </label>
+          </div>
 
             <div className="profile-grid">
-              <div>
-                <strong>Kaydedilen Gönderi Sayısı:</strong>{" "}
-                {fmtNumber(getSourcePostCount(selectedUser), "0")}
-              </div>
-              <div>
-                <strong>Cinsiyet:</strong> {fmtFieldText(userProfile?.sex, "Cinsiyet: Erişilemez")}
-              </div>
-              <div>
-                <strong>Durum:</strong> {fmtFieldText(userProfile?.status, "Durum: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Hakkında:</strong> {fmtFieldText(userProfile?.about, "Hakkında: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Şehir:</strong> {fmtFieldText(userProfile?.city, "Şehir: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Ülke:</strong> {fmtFieldText(userProfile?.country, "Ülke: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Memleket:</strong> {fmtFieldText(userProfile?.home_town, "Memleket: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Doğum Tarihi:</strong> {fmtFieldText(userProfile?.bdate, "Doğum tarihi: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>İş / Eğitim:</strong> {fmtFieldText(userProfile?.occupation, "İş / Eğitim: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Kariyer:</strong> {fmtFieldText(userProfile?.career, "Kariyer: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Üniversiteler:</strong>{" "}
-                {fmtFieldText(userProfile?.universities, "Üniversiteler: Erişilemez / Yok")}
-              </div>
-              <div>
-                <strong>Takipçi Sayısı:</strong>{" "}
-                {fmtNumber(userProfile?.followers_count, "Takipçi sayısı: Erişilemez")}
-              </div>
-              <div>
-                <strong>Son Görülme:</strong>{" "}
-                {userProfile?.last_seen !== undefined && userProfile?.last_seen !== null
-                  ? fmtDate(userProfile.last_seen)
-                  : "Son görülme: Erişilemez"}
-              </div>
+              <ProfileFieldRow label="Domain" value={userProfile?.domain} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Cinsiyet" value={userProfile?.sex} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Takma Ad" value={userProfile?.nickname} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Screen Name" value={userProfile?.screen_name} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Durum" value={userProfile?.status} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
+              <ProfileFieldRow label="Hakkında" value={userProfile?.about} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
+              <ProfileFieldRow label="Ülke" value={userProfile?.country} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Şehir" value={userProfile?.city} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Memleket" value={userProfile?.home_town} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Doğum Tarihi" value={userProfile?.bdate} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="İş / Eğitim" value={userProfile?.occupation} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="İş / Eğitim Tipi" value={userProfile?.occupation_type} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kariyer" value={userProfile?.career} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kızlık Soyadı" value={userProfile?.maiden_name} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="İlişki Durumu" value={userProfile?.relation} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Askerlik" value={userProfile?.military} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Yakınlar" value={userProfile?.relatives} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Üniversiteler" value={userProfile?.universities} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Okullar" value={userProfile?.schools} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Eğitim" value={userProfile?.education} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Diller" value={userProfile?.languages} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kişisel Bilgiler" value={userProfile?.personal} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Saat Dilimi" value={userProfile?.timezone} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="İlgi Alanları" value={userProfile?.interests} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Aktiviteler" value={userProfile?.activities} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kitaplar" value={userProfile?.books} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="TV" value={userProfile?.tv} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Oyunlar" value={userProfile?.games} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Filmler" value={userProfile?.movies} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Müzik" value={userProfile?.music} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Alıntılar" value={userProfile?.quotes} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>              
+              <ProfileFieldRow label="İletişim" value={userProfile?.contacts} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Bağlantılar" value={userProfile?.connections} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Dışa Aktarımlar" value={userProfile?.exports} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Ortak Bağlantı Sayısı" value={userProfile?.common_count} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Arkadaşlık Durumu" value={userProfile?.friend_status} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Telefon Bilgisi" value={userProfile?.has_mobile} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Duvara Yazma İzni" value={userProfile?.can_post} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Tüm Gönderileri Görme" value={userProfile?.can_see_all_posts} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Özel Mesaj İzni" value={userProfile?.can_write_private_message} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Arkadaşlık İsteği İzni" value={userProfile?.can_send_friend_request} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Gruba Davet İzni" value={userProfile?.can_be_invited_group} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Ses/Müzik Görme İzni" value={userProfile?.can_see_audio} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Akıştan Gizli" value={userProfile?.is_hidden_from_feed} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Favori Durumu" value={userProfile?.is_favorite} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Arkadaşlık Bağlantısı" value={userProfile?.is_friend} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Fotoğraf ID" value={userProfile?.photo_id} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Fotoğraf Var mı" value={userProfile?.has_photo} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kapalı Profile Erişim" value={userProfile?.can_access_closed} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Hesap Durumu (Deactivated)" value={userProfile?.deactivated} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kırpılmış Fotoğraf Verisi" value={userProfile?.crop_photo} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Kaydedilen Gönderi Sayısı"value={getSourcePostCount(selectedUser)}showEmpty={true}customRender={fmtNumber(getSourcePostCount(selectedUser), "0")}/>
+
+              <ProfileFieldRow
+                  label="Takipçi Sayısı"
+                  value={userProfile?.followers_count}
+                  showEmpty={showEmptyFields}
+                  customRender={
+                    userProfile?.followers_count !== undefined && userProfile?.followers_count !== null
+                      ? fmtNumber(userProfile.followers_count, "0")
+                      : showEmptyFields
+                      ? ""
+                      : null
+                  }
+                />
+                <ProfileFieldRow
+                  label="Son Görülme"
+                  value={userProfile?.last_seen}
+                  showEmpty={showEmptyFields}
+                  customRender={
+                    userProfile?.last_seen !== undefined && userProfile?.last_seen !== null
+                      ? fmtDate(userProfile.last_seen)
+                      : showEmptyFields
+                      ? ""
+                      : null
+                  }
+                />
               <div>
                 <strong>Web Sitesi:</strong>{" "}
                 {fmtFieldText(userProfile?.site, "Web sitesi: Erişilemez / Yok")}
