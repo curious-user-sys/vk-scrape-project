@@ -36,9 +36,17 @@ _ERR_NOT_FOUND = {15, 18, 30, 113, 125, 203, 204, 220}
 _USER_ALIAS_RE = re.compile(r"^id(\d{1,12})$", re.I)
 
 USER_FIELDS = (
-    "about,bdate,can_access_closed,career,city,country,deactivated,domain,"
-    "followers_count,home_town,is_closed,last_seen,occupation,online,"
-    "photo_100,photo_200,screen_name,sex,site,status,universities,verified"
+    "activities,about,books,bdate,"
+    "can_be_invited_group,can_post,can_see_all_posts,can_see_audio,"
+    "can_send_friend_request,can_write_private_message,career,common_count,"
+    "connections,contacts,city,crop_photo,domain,education,exports,"
+    "followers_count,friend_status,has_photo,has_mobile,home_town,photo_100,"
+    "photo_200,photo_200_orig,photo_400_orig,photo_50,sex,site,schools,"
+    "screen_name,status,verified,games,interests,is_favorite,is_friend,"
+    "is_hidden_from_feed,last_seen,maiden_name,military,movies,music,"
+    "nickname,occupation,online,personal,photo_id,photo_max,photo_max_orig,"
+    "quotes,relation,relatives,timezone,tv,universities,is_verified,"
+    "can_access_closed,country,deactivated"
 )
 
 
@@ -55,9 +63,26 @@ class VkNotFoundError(VkScraperError):
 
 
 class VkTransientError(VkScraperError):
-    """Geçici ağ / rate-limit / sunucu hatası (sınırlı retry yapılır)."""
+    """Geçici ağ / rate-limit / sunucu hatası (sınırlı retry yapılır)."""     
 
+def format_relative_label(rel: dict, users_by_id: dict[int, dict], site_url: str) -> str:
+    rel_type = str(rel.get("type") or rel.get("name") or "yakın").strip()
+    raw_id = rel.get("id") or rel.get("user_id")
 
+    if raw_id is None:
+            return rel_type
+
+    uid = int(raw_id)
+    person = users_by_id.get(uid) or {}
+    full_name = (
+        " ".join(p for p in (person.get("first_name"), person.get("last_name")) if p).strip()
+        or str(rel.get("name") or "").strip()
+        or f"id{uid}"
+    )
+    slug = person.get("screen_name") or person.get("domain") or f"id{uid}"
+    profile_url = f"{site_url}/{slug}"
+    return f"{rel_type} · {profile_url} {full_name}"
+    
 def parse_community_ref(raw_input: str) -> dict:
     """Kullanıcı girdisini doğrular; rastgele URL'leri (SSRF) engeller."""
     value = (raw_input or "").strip()
@@ -302,26 +327,103 @@ class VkClient:
             if isinstance(uni, dict) and uni.get("name")
         ]
 
+        relation_map = {
+            1: "Evli değil",
+            2: "İlişkisi var",
+            3: "Nişanlı",
+            4: "Evli",
+            5: "Her şey karmaşık",
+            6: "Aktif arayışta",
+            7: "Aşık",
+            8: "Medeni birliktelik",
+        }
+        langs = []
+        if isinstance(u.get("personal"), dict):
+            raw_langs = u["personal"].get("langs") or []
+            langs = [str(x) for x in raw_langs if x]
+
+        enriched_relatives, enriched_career = self.enrich_user_profile_relations(
+            self,
+            u,
+            site_url=VK_SITE,
+        )
+
         profile_data = {
             "first_name": u.get("first_name"),
             "last_name": u.get("last_name"),
-            "photo": u.get("photo_200") or u.get("photo_100"),
+            "nickname": u.get("nickname") or None,
+            "maiden_name": u.get("maiden_name") or None,
+            "photo": u.get("photo_max") or u.get("photo_200") or u.get("photo_100"),
+            "photo_50": u.get("photo_50"),
+            "photo_100": u.get("photo_100"),
+            "photo_200": u.get("photo_200"),
+            "photo_max": u.get("photo_max"),
+            "photo_base": u.get("photo_base"),
+            "photo_id": u.get("photo_id"),
+            "has_photo": bool(u.get("has_photo")),
             "sex": sex_map.get(u.get("sex")),
+            "relation": relation_map.get(u.get("relation")),
             "status": u.get("status") or None,
             "about": u.get("about") or None,
             "bdate": u.get("bdate") or None,
             "city": (u.get("city") or {}).get("title") if isinstance(u.get("city"), dict) else None,
             "country": (u.get("country") or {}).get("title") if isinstance(u.get("country"), dict) else None,
             "home_town": u.get("home_town") or None,
+            "timezone": u.get("timezone"),
             "followers_count": u.get("followers_count"),
             "site": u.get("site") or None,
             "occupation": (u.get("occupation") or {}).get("name") if isinstance(u.get("occupation"), dict) else None,
+            "occupation_type": (u.get("occupation") or {}).get("type") if isinstance(u.get("occupation"), dict) else None,
+            #"career": u.get("career") if isinstance(u.get("career"), list) and u.get("career") else [],
+            "career": enriched_career,
+            "military": u.get("military") if isinstance(u.get("military"), list) and u.get("military") else [],
             "universities": universities,
-            "is_verified": bool(u.get("verified")),
+            "schools": u.get("schools") if isinstance(u.get("schools"), list) and u.get("schools") else [],
+            #"relatives": u.get("relatives") if isinstance(u.get("relatives"), list) and u.get("relatives") else [],
+            "relatives": enriched_relatives,
+            "languages": langs,
+            "personal": u.get("personal") if isinstance(u.get("personal"), dict) and u.get("personal") else None,
+            "interests": u.get("interests") or None,
+            "books": u.get("books") or None,
+            "tv": u.get("tv") or None,
+            "quotes": u.get("quotes") or None,
+            "games": u.get("games") or None,
+            "movies": u.get("movies") or None,
+            "activities": u.get("activities") or None,
+            "music": u.get("music") or None,
+            "can_post": bool(u.get("can_post")),
+            "can_see_all_posts": bool(u.get("can_see_all_posts")),
+            "can_write_private_message": bool(u.get("can_write_private_message")),
+            "can_send_friend_request": bool(u.get("can_send_friend_request")),
+            "friend_status": u.get("friend_status"),
+            "blacklisted": bool(u.get("blacklisted")),
+            "blacklisted_by_me": bool(u.get("blacklisted_by_me")),
+            "is_hidden_from_feed": bool(u.get("is_hidden_from_feed")),
+            "is_verified": bool(u.get("verified") or u.get("is_verified")),
             "is_online": bool(u.get("online")),
             "last_seen": last_seen_iso,
             "can_access_closed": bool(u.get("can_access_closed")),
             "accessible_fields": sorted(k for k, v in u.items() if v not in (None, "", [], {})),
+            "can_be_invited_group": u.get("can_be_invited_group"),
+            "can_see_audio": u.get("can_see_audio"),
+            "common_count": u.get("common_count"),
+            "connections": u.get("connections"),
+            "contacts": u.get("contacts"),
+            "crop_photo": u.get("crop_photo"),
+            "deactivated": u.get("deactivated"),
+            "domain": u.get("domain"),
+            "education": u.get("education"),
+            "exports": u.get("exports"),
+            "has_mobile": u.get("has_mobile"),
+            "is_closed": u.get("is_closed"),
+            "is_favorite": u.get("is_favorite"),
+            "is_friend": u.get("is_friend"),
+            "online": u.get("online"),
+            "photo_200_orig": u.get("photo_200_orig"),
+            "photo_400_orig": u.get("photo_400_orig"),
+            "photo_max_orig": u.get("photo_max_orig"),
+            "screen_name": u.get("screen_name"),
+            "verified": u.get("verified"),
         }
 
         return {
@@ -450,6 +552,155 @@ class VkClient:
 
         return extras
 
+    @staticmethod
+    def enrich_user_profile_relations(
+        vk_client,
+        u: dict,
+        site_url: str = "https://vk.ru",
+        known_users: dict[int, dict] | None = None,
+        known_groups: dict[int, dict] | None = None,
+        known_cities: dict[int, str] | None = None,
+        known_countries: dict[int, str] | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """relatives ve career alanlarındaki ID'leri isim/URL ile zenginleştirir."""
+        users_cache: dict[int, dict] = dict(known_users or {})
+        groups_cache: dict[int, dict] = dict(known_groups or {})
+        cities_cache: dict[int, str] = dict(known_cities or {})
+        countries_cache: dict[int, str] = dict(known_countries or {})
+
+        raw_relatives = [r for r in (u.get("relatives") or []) if isinstance(r, dict)]
+        raw_career = [c for c in (u.get("career") or []) if isinstance(c, dict)]
+
+        # 1. Eksik yakın kullanıcı ID'lerini topla ve toplu çek
+        rel_ids = {
+            int(r["id"])
+            for r in raw_relatives
+            if r.get("id") is not None and int(r["id"]) not in users_cache
+        }
+        if rel_ids:
+            fetched_users = vk_client._call(
+                "users.get",
+                {
+                    "user_ids": ",".join(str(i) for i in sorted(rel_ids)),
+                    "fields": "screen_name,domain",
+                },
+            )
+            if isinstance(fetched_users, list):
+                for item in fetched_users:
+                    if isinstance(item, dict) and item.get("id") is not None:
+                        users_cache[int(item["id"])] = item
+
+        # 2. Eksik kariyer group_id, city_id ve country_id değerlerini topla
+        group_ids = {
+            int(c["group_id"])
+            for c in raw_career
+            if c.get("group_id") is not None and int(c["group_id"]) not in groups_cache
+        }
+        city_ids = {
+            int(c["city_id"])
+            for c in raw_career
+            if c.get("city_id") is not None and int(c["city_id"]) not in cities_cache
+        }
+        country_ids = {
+            int(c["country_id"])
+            for c in raw_career
+            if c.get("country_id") is not None and int(c["country_id"]) not in countries_cache
+        }
+
+        if isinstance(u.get("city"), dict) and u["city"].get("id") is not None and u["city"].get("title"):
+            cities_cache[int(u["city"]["id"])] = str(u["city"]["title"])
+        if isinstance(u.get("country"), dict) and u["country"].get("id") is not None and u["country"].get("title"):
+            countries_cache[int(u["country"]["id"])] = str(u["country"]["title"])
+
+        if group_ids:
+            fetched_groups = vk_client._call(
+                "groups.getById",
+                {"group_ids": ",".join(str(i) for i in sorted(group_ids))},
+            )
+            group_list = (
+                fetched_groups.get("groups")
+                if isinstance(fetched_groups, dict)
+                else fetched_groups
+            )
+            if isinstance(group_list, list):
+                for g in group_list:
+                    if isinstance(g, dict) and g.get("id") is not None:
+                        groups_cache[int(g["id"])] = g
+
+        if city_ids:
+            fetched_cities = vk_client._call(
+                "database.getCitiesById",
+                {"city_ids": ",".join(str(i) for i in sorted(city_ids))},
+            )
+            if isinstance(fetched_cities, list):
+                for item in fetched_cities:
+                    if isinstance(item, dict) and item.get("id") is not None and item.get("title"):
+                        cities_cache[int(item["id"])] = str(item["title"])
+
+        if country_ids:
+            fetched_countries = vk_client._call(
+                "database.getCountriesById",
+                {"country_ids": ",".join(str(i) for i in sorted(country_ids))},
+            )
+            if isinstance(fetched_countries, list):
+                for item in fetched_countries:
+                    if isinstance(item, dict) and item.get("id") is not None and item.get("title"):
+                        countries_cache[int(item["id"])] = str(item["title"])
+
+        # 3. Zenginleştirilmiş dizileri oluştur
+        enriched_relatives: list[dict] = []
+        for r in raw_relatives:
+            item = dict(r)
+            uid = int(r["id"]) if r.get("id") is not None else None
+            person = users_cache.get(uid, {}) if uid is not None else {}
+            slug = person.get("screen_name") or person.get("domain") or (f"id{uid}" if uid else None)
+            full_name = (
+                " ".join(p for p in (person.get("first_name"), person.get("last_name")) if p).strip()
+                or str(r.get("name") or "").strip()
+                or None
+            )
+            item["name"] = full_name
+            item["url"] = f"{site_url}/{slug}" if slug else None
+            item["display"] = format_relative_label(r, users_cache, site_url)
+            enriched_relatives.append(item)
+
+        enriched_career: list[dict] = []
+        for c in raw_career:
+            item = dict(c)
+            gid = int(c["group_id"]) if c.get("group_id") is not None else None
+            cid = int(c["city_id"]) if c.get("city_id") is not None else None
+            cnt_id = int(c["country_id"]) if c.get("country_id") is not None else None
+
+            grp = groups_cache.get(gid, {}) if gid is not None else {}
+            if grp.get("name"):
+                item["group_name"] = grp["name"]
+                g_slug = grp.get("screen_name") or f"club{gid}"
+                item["group_url"] = f"{site_url}/{g_slug}"
+            if cid is not None and cid in cities_cache:
+                item["city_name"] = cities_cache[cid]
+            if cnt_id is not None and cnt_id in countries_cache:
+                item["country_name"] = countries_cache[cnt_id]
+
+            parts = [
+                p
+                for p in (
+                    item.get("group_name") or item.get("company"),
+                    item.get("position"),
+                    item.get("city_name"),
+                    item.get("country_name"),
+                )
+                if p
+            ]
+            years = [str(y) for y in (item.get("from"), item.get("to")) if y]
+            if years:
+                parts.append("-".join(years))
+            if parts:
+                item["display"] = " · ".join(parts)
+
+            enriched_career.append(item)
+
+        return enriched_relatives, enriched_career
+   
     def fetch_wall_posts(self, vk_owner_id: int, limit: int = 100) -> list[dict]:
         """Sayfalı olarak en fazla `limit` güncel gönderi çeker."""
         collected: list[dict] = []
