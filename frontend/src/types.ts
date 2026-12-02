@@ -11,6 +11,15 @@ export interface CommunitySearchItem {
   is_verified: boolean;
 }
 
+export interface RelationPartner {
+  id?: number | string;
+  first_name?: string;
+  last_name?: string;
+  url?: string;
+  display?: string;
+  [key: string]: unknown;
+}
+
 export interface BackendCommentItem {
   vk_comment_id: number;
   parent_vk_comment_id?: number | null;
@@ -128,6 +137,7 @@ export interface ProfileData {
   has_photo?: boolean;
   sex?: string | number | null;
   relation?: string | number | null;
+  relation_partner?: RelationPartner | null;
   status?: string | null;
   about?: string | null;
   bdate?: string | null;

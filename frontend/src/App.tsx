@@ -112,6 +112,11 @@ type FieldInput =
   | undefined;
   
 const formatObjItem = (obj: Record<string, unknown>): string => {
+
+  if (typeof obj.display === "string" && obj.display.trim().length > 0) {
+    return obj.display.trim();
+  }
+
   const priorityKeys = [
     "display",
     "name",
@@ -128,31 +133,31 @@ const formatObjItem = (obj: Record<string, unknown>): string => {
   ];
   const parts: string[] = [];
 
-  if (typeof obj.display === "string" && obj.display.trim().length > 0) {
-  return obj.display.trim();
-  }
-  
-  for (const key of priorityKeys) {
+for (const key of priorityKeys) {
     const v = obj[key];
     if (v !== null && v !== undefined && String(v).trim() !== "") {
       parts.push(String(v).trim());
     }
   }
 
-  // Yıl / tarih aralığı varsa ekle
-  const years = [obj.from, obj.to, obj.year, obj.graduation]
+  // Okul sınıfı varsa ekle
+  if (obj.class !== null && obj.class !== undefined && String(obj.class).trim() !== "") {
+    parts.push(`Sınıf: ${String(obj.class).trim()}`);
+  }
+
+  // Yıl / mezuniyet / tarih aralığı varsa ekle
+  const years = [obj.from, obj.to, obj.year, obj.year_graduated, obj.graduation]
     .filter((y) => y !== null && y !== undefined && String(y).trim() !== "")
     .map(String);
   if (years.length > 0) {
-    parts.push(years.join("-"));
+    parts.push(Array.from(new Set(years)).join("-"));
   }
 
   if (parts.length > 0) {
-    // Tekrarlayan parçaları temizle
     return Array.from(new Set(parts)).join(" · ");
   }
 
-const fallbackEntries = Object.entries(obj)
+  const fallbackEntries = Object.entries(obj)
     .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
     .map(([k, v]) => {
       if (Array.isArray(v)) {
@@ -212,12 +217,115 @@ const fmtFieldText = (val?: FieldInput, fallback = "Erişilemez / Veri yok"): st
   return str.length > 0 ? str : fallback;
 };
 
+
 interface ProfileFieldRowProps {
   label: string;
   value: FieldInput;
   showEmpty: boolean;
   customRender?: React.ReactNode;
 }
+
+const renderRelationPartner = (val?: FieldInput) => {
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    return fmtFieldText(val, "");
+  }
+  const rp = val as Record<string, unknown>;
+  const fullName = [rp.first_name, rp.last_name]
+    .filter((x) => x !== null && x !== undefined && String(x).trim() !== "")
+    .join(" ")
+    .trim();
+  const id = rp.id ? String(rp.id).trim() : "";
+  const url =
+    typeof rp.url === "string" && rp.url.trim()
+      ? rp.url.trim()
+      : id
+      ? `https://vk.com/id${id}`
+      : "";
+
+  const label = fullName || (typeof rp.display === "string" && rp.display.trim()) || "";
+
+  if (label && url) {
+    return (
+      <span>
+        {label}{" "}
+        <a href={url} target="_blank" rel="noopener noreferrer">
+          {url}
+        </a>
+      </span>
+    );
+  }
+
+  if (url) {
+    return (
+      <a href={url} target="_blank" rel="noopener noreferrer">
+        {url}
+      </a>
+    );
+  }
+
+  return label || formatObjItem(rp);
+};
+
+const renderRelatives = (val?: FieldInput) => {
+  if (!Array.isArray(val) || val.length === 0) {
+    return fmtFieldText(val, "");
+  }
+
+  const nodes = val
+    .map((item, idx) => {
+      if (!item || typeof item !== "object") {
+        const text = String(item ?? "").trim();
+        return text ? <span key={idx}>{text}</span> : null;
+      }
+
+      const rel = item as Record<string, unknown>;
+      const rawText = typeof rel.display === "string" ? rel.display.trim() : "";
+      const urlMatch = rawText.match(/https?:\/\/\S+/);
+      const id = rel.id ? String(rel.id).trim() : "";
+      const url = urlMatch ? urlMatch[0] : id ? `https://vk.com/id${id}` : "";
+
+      const fullName = [rel.first_name, rel.last_name]
+        .filter((x) => x !== null && x !== undefined && String(x).trim() !== "")
+        .join(" ")
+        .trim();
+
+      const cleanedDisplay = rawText
+        .replace(/https?:\/\/\S+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      const nameText = fullName || cleanedDisplay;
+      const relType = rel.type ? String(rel.type).trim() : "";
+
+      return (
+        <span key={idx}>
+          {relType ? `${relType}: ` : ""}
+          {nameText ? `${nameText} ` : ""}
+          {url ? (
+            <a href={url} target="_blank" rel="noopener noreferrer">
+              {url}
+            </a>
+          ) : (
+            !nameText && formatObjItem(rel)
+          )}
+        </span>
+      );
+    })
+    .filter(Boolean);
+
+  if (nodes.length === 0) return "";
+
+  return (
+    <span>
+      {nodes.map((node, i) => (
+        <span key={i}>
+          {i > 0 && " | "}
+          {node}
+        </span>
+      ))}
+    </span>
+  );
+};
 
 const ProfileFieldRow = ({ label, value, showEmpty, customRender }: ProfileFieldRowProps) => {
   const hasValue = customRender !== undefined ? Boolean(customRender) : hasMeaningfulValue(value);
@@ -1472,7 +1580,6 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
               <ProfileFieldRow label="Cinsiyet" value={userProfile?.sex} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Takma Ad" value={userProfile?.nickname} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Screen Name" value={userProfile?.screen_name} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Durum" value={userProfile?.status} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
               <ProfileFieldRow label="Hakkında" value={userProfile?.about} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
               <ProfileFieldRow label="Ülke" value={userProfile?.country} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Şehir" value={userProfile?.city} showEmpty={showEmptyFields} />
@@ -1482,9 +1589,36 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
               <ProfileFieldRow label="İş / Eğitim Tipi" value={userProfile?.occupation_type} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Kariyer" value={userProfile?.career} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Kızlık Soyadı" value={userProfile?.maiden_name} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Durum" value={userProfile?.status}showEmpty={showEmptyFields}customRender={hasMeaningfulValue(userProfile?.status) ? (<ExpandableText text={fmtFieldText(userProfile?.status, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
               <ProfileFieldRow label="İlişki Durumu" value={userProfile?.relation} showEmpty={showEmptyFields} />
+              
+              <ProfileFieldRow
+  label="Eş / Partner"
+  value={userProfile?.relation_partner}
+  showEmpty={showEmptyFields}
+  customRender={
+    hasMeaningfulValue(userProfile?.relation_partner)
+      ? renderRelationPartner(userProfile?.relation_partner)
+      : showEmptyFields
+      ? ""
+      : null
+  }
+/>
+<ProfileFieldRow
+  label="Yakınlar"
+  value={userProfile?.relatives}
+  showEmpty={showEmptyFields}
+  customRender={
+    hasMeaningfulValue(userProfile?.relatives)
+      ? renderRelatives(userProfile?.relatives)
+      : showEmptyFields
+      ? ""
+      : null
+  }
+/>
+              <ProfileFieldRow label="İletişim" value={userProfile?.contacts} showEmpty={showEmptyFields} />
+              <ProfileFieldRow label="Bağlantılar" value={userProfile?.connections} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Askerlik" value={userProfile?.military} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Yakınlar" value={userProfile?.relatives} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Üniversiteler" value={userProfile?.universities} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Okullar" value={userProfile?.schools} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Eğitim" value={userProfile?.education} showEmpty={showEmptyFields} />
@@ -1499,8 +1633,6 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
               <ProfileFieldRow label="Filmler" value={userProfile?.movies} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Müzik" value={userProfile?.music} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Alıntılar" value={userProfile?.quotes} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>              
-              <ProfileFieldRow label="İletişim" value={userProfile?.contacts} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Bağlantılar" value={userProfile?.connections} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Dışa Aktarımlar" value={userProfile?.exports} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Ortak Bağlantı Sayısı" value={userProfile?.common_count} showEmpty={showEmptyFields} />
               <ProfileFieldRow label="Arkadaşlık Durumu" value={userProfile?.friend_status} showEmpty={showEmptyFields} />

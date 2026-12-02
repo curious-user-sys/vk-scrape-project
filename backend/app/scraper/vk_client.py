@@ -9,6 +9,9 @@ from urllib.parse import urlparse
 from curl_cffi import requests as cffi_requests
 
 from app.core.config import settings
+import json
+from pathlib import Path
+
 
 VK_API_BASE = "https://web.api.vk.ru"
 VK_LOGIN_BASE = "https://login.vk.ru"
@@ -63,7 +66,36 @@ class VkNotFoundError(VkScraperError):
 
 
 class VkTransientError(VkScraperError):
-    """Geçici ağ / rate-limit / sunucu hatası (sınırlı retry yapılır)."""     
+    """Geçici ağ / rate-limit / sunucu hatası (sınırlı retry yapılır)."""   
+
+
+RAW_USERS_DIR = Path("/home/emre/Desktop/vk-scrape/outputs")
+
+
+def save_raw_user_json(user_id: int, raw_user: dict) -> Path:
+    RAW_USERS_DIR.mkdir(parents=True, exist_ok=True)
+
+    target = RAW_USERS_DIR / f"{user_id}.json"
+
+    payload = dict(raw_user)
+
+    if target.exists():
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                existing.update(payload)
+                payload = existing
+        except Exception:
+            pass
+
+    target.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    print(f"Dosya kaydedildi: {target.resolve()}")
+
+    return target
 
 def format_relative_label(rel: dict, users_by_id: dict[int, dict], site_url: str) -> str:
     rel_type = str(rel.get("type") or rel.get("name") or "yakın").strip()
@@ -304,8 +336,9 @@ class VkClient:
             raise VkNotFoundError(f"Kullanıcı bulunamadı: {user_id}")
 
         u = users[0]
-        if u.get("deactivated"):
-            raise VkNotFoundError(f"Kullanıcı hesabı aktif değil ({u['deactivated']}).")
+        
+        uid = int(u["id"])
+        save_raw_user_json(uid, u)
 
         uid = int(u["id"])
         screen_name = u.get("screen_name") or u.get("domain")
@@ -348,6 +381,8 @@ class VkClient:
             site_url=VK_SITE,
         )
 
+        
+
         profile_data = {
             "first_name": u.get("first_name"),
             "last_name": u.get("last_name"),
@@ -363,6 +398,7 @@ class VkClient:
             "has_photo": bool(u.get("has_photo")),
             "sex": sex_map.get(u.get("sex")),
             "relation": relation_map.get(u.get("relation")),
+            "relation_partner": (u.get("relation_partner") or {}) if isinstance(u.get("relation_partner"), dict) else None,
             "status": u.get("status") or None,
             "about": u.get("about") or None,
             "bdate": u.get("bdate") or None,
@@ -562,6 +598,7 @@ class VkClient:
         known_cities: dict[int, str] | None = None,
         known_countries: dict[int, str] | None = None,
     ) -> tuple[list[dict], list[dict]]:
+        
         """relatives ve career alanlarındaki ID'leri isim/URL ile zenginleştirir."""
         users_cache: dict[int, dict] = dict(known_users or {})
         groups_cache: dict[int, dict] = dict(known_groups or {})
