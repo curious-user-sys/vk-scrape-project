@@ -89,7 +89,7 @@ def test_create_source_error_handling_and_duplicate_409(client, monkeypatch):
                 "url": "https://vk.com/gazeta",
             }
 
-    monkeypatch.setattr("app.api.routes.VkClient", FakeVkClient)
+    monkeypatch.setattr("app.services.sources.VkClient", FakeVkClient)
 
     assert client.post("/api/sources", json={"input_ref": "bad://url"}).status_code == 400
     assert client.post("/api/sources", json={"input_ref": "yok_boyle_grup"}).status_code == 404

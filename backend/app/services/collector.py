@@ -1,26 +1,46 @@
+# app/services/collector.py
 from datetime import datetime, timezone
+import threading
 from sqlalchemy.orm import Session
-
+from app.db.session import SessionLocal
 from app.core.config import settings
 from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
-from app.scraper.vk_client import VkClient, VkScraperError
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm.exc import ObjectDeletedError
-import threading
+from backend.app.exceptions.exceptions import VkScraperError
+from app.scraper.vk_client import VkClient
+from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import desc
 
+# Aktif tarama oturumunu thread-safe şekilde takip eden global durum
 _active_run_id: int | None = None
 _active_stop_event: threading.Event | None = None
 _state_lock = threading.Lock()
+_bg_stop_event = threading.Event()
+
+# =============================================================================
+# 1. Yardımcılar ve Durdurma Sinyali (State & Stop Control)
+# =============================================================================
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
+    """Son tarama geçmişini en yeniden eskiye doğru döner."""
+    return (
+        db.query(ScrapeRun)
+        .order_by(desc(ScrapeRun.started_at))
+        .limit(limit)
+        .all()
+    )
+
+def is_collection_running(db: Session) -> bool:
+    """Veritabanında şu an 'running' durumunda bir tarama olup olmadığını döner."""
+    return db.query(ScrapeRun.id).filter(ScrapeRun.status == "running").first() is not None
 
 def is_stop_requested(stop_event: threading.Event | None = None) -> bool:
     if stop_event is not None and stop_event.is_set():
         return True
     with _state_lock:
         return bool(_active_stop_event is not None and _active_stop_event.is_set())
-
 
 def request_stop_collection(db: Session) -> dict:
     with _state_lock:
@@ -50,6 +70,10 @@ def request_stop_collection(db: Session) -> dict:
         return {"stopped": True, "run_id": stale_run.id, "message": "Asılı kalan tarama kaydı kapatıldı."}
 
     return {"stopped": False, "run_id": None, "message": "Durdurulacak aktif toplama"}
+
+# =============================================================================
+# 2. Veritabanı Kayıt ve Senkronizasyon (Persistence / Upsert)
+# =============================================================================
 
 def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[int, int]:
     """Gönderileri (source_id, vk_post_id) üzerinden ekler veya günceller."""
@@ -96,6 +120,101 @@ def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[i
 
     return added, updated
 
+
+def upsert_comments(
+    db: Session, post_id: int, comments_data: list[dict]
+) -> tuple[int, int]:
+    """Yorum ve alt yorumları (post_id, vk_comment_id) üzerinden ekler veya günceller."""
+    now = utcnow()
+    added = 0
+    updated = 0
+
+    for item in comments_data:
+        vk_comment_id = item["vk_comment_id"]
+        existing = (
+            db.query(Comment)
+            .filter(Comment.post_id == post_id, Comment.vk_comment_id == vk_comment_id)
+            .first()
+        )
+        if existing:
+            existing.parent_vk_comment_id = item.get("parent_vk_comment_id")
+            existing.reply_to_vk_comment_id = item.get("reply_to_vk_comment_id")
+            existing.reply_to_vk_user_id = item.get("reply_to_vk_user_id")
+            existing.from_id = item.get("from_id")
+            existing.author_name = item.get("author_name")
+            existing.text = item.get("text")
+            existing.published_at = item["published_at"]
+            existing.likes_count = item.get("likes_count", 0)
+            existing.attachments = item.get("attachments")
+            existing.thread_count = item.get("thread_count", 0)
+            existing.last_seen_at = now
+            updated += 1
+        else:
+            db.add(
+                Comment(
+                    post_id=post_id,
+                    vk_comment_id=vk_comment_id,
+                    parent_vk_comment_id=item.get("parent_vk_comment_id"),
+                    reply_to_vk_comment_id=item.get("reply_to_vk_comment_id"),
+                    reply_to_vk_user_id=item.get("reply_to_vk_user_id"),
+                    from_id=item.get("from_id"),
+                    author_name=item.get("author_name"),
+                    text=item.get("text"),
+                    published_at=item["published_at"],
+                    likes_count=item.get("likes_count", 0),
+                    attachments=item.get("attachments"),
+                    thread_count=item.get("thread_count", 0),
+                    first_seen_at=now,
+                    last_seen_at=now,
+                )
+            )
+            added += 1
+
+    return added, updated
+
+def fetch_and_sync_post_comments(
+    db: Session,
+    post_id: int,
+    page: int = 1,
+    page_size: int = 10,
+) -> dict:
+    """Gönderi yorumlarını VK'dan çeker, DB'ye kaydeder ve sayfalanmış sonucu döner."""
+    post = (
+        db.query(Post)
+        .options(joinedload(Post.source))
+        .filter(Post.id == post_id)
+        .first()
+    )
+    if not post or not post.source:
+        raise LookupError("Gönderi bulunamadı.")
+
+    offset = (page - 1) * page_size
+    client = VkClient(request_delay=0.0, max_retries=2)
+    fetched = client.fetch_post_comments(
+        owner_id=post.source.vk_owner_id,
+        post_id=post.vk_post_id,
+        offset=offset,
+        count=page_size,
+        thread_items_count=page_size,
+    )
+
+    added, updated = upsert_comments(db, post.id, fetched["flat_comments"])
+    db.commit()
+
+    current_level = fetched["current_level_count"]
+    total_count = fetched["total_count"]
+    has_more = current_level > 0 and (offset + current_level) < total_count
+
+    return {
+        "post_id": post.id,
+        "total_count": total_count,
+        "page": page,
+        "page_size": page_size,
+        "has_more": has_more,
+        "added_count": added,
+        "updated_count": updated,
+        "items": fetched["comments"],
+    }
 
 def sync_user_followers(
     db: Session,
@@ -188,6 +307,9 @@ def sync_user_followers(
         "sample": sample_list,
     }
 
+# =============================================================================
+# 3. Ana Tarama Orkestrasyonu (Orchestration)
+# =============================================================================
 
 def run_collection(
     db: Session,
@@ -319,53 +441,11 @@ def run_collection(
                 _active_run_id = None
                 _active_stop_event = None
 
-def upsert_comments(
-    db: Session, post_id: int, comments_data: list[dict]
-) -> tuple[int, int]:
-    """Yorum ve alt yorumları (post_id, vk_comment_id) üzerinden ekler veya günceller."""
-    now = utcnow()
-    added = 0
-    updated = 0
-
-    for item in comments_data:
-        vk_comment_id = item["vk_comment_id"]
-        existing = (
-            db.query(Comment)
-            .filter(Comment.post_id == post_id, Comment.vk_comment_id == vk_comment_id)
-            .first()
-        )
-        if existing:
-            existing.parent_vk_comment_id = item.get("parent_vk_comment_id")
-            existing.reply_to_vk_comment_id = item.get("reply_to_vk_comment_id")
-            existing.reply_to_vk_user_id = item.get("reply_to_vk_user_id")
-            existing.from_id = item.get("from_id")
-            existing.author_name = item.get("author_name")
-            existing.text = item.get("text")
-            existing.published_at = item["published_at"]
-            existing.likes_count = item.get("likes_count", 0)
-            existing.attachments = item.get("attachments")
-            existing.thread_count = item.get("thread_count", 0)
-            existing.last_seen_at = now
-            updated += 1
-        else:
-            db.add(
-                Comment(
-                    post_id=post_id,
-                    vk_comment_id=vk_comment_id,
-                    parent_vk_comment_id=item.get("parent_vk_comment_id"),
-                    reply_to_vk_comment_id=item.get("reply_to_vk_comment_id"),
-                    reply_to_vk_user_id=item.get("reply_to_vk_user_id"),
-                    from_id=item.get("from_id"),
-                    author_name=item.get("author_name"),
-                    text=item.get("text"),
-                    published_at=item["published_at"],
-                    likes_count=item.get("likes_count", 0),
-                    attachments=item.get("attachments"),
-                    thread_count=item.get("thread_count", 0),
-                    first_seen_at=now,
-                    last_seen_at=now,
-                )
-            )
-            added += 1
-
-    return added, updated
+def run_collection_bg(limit: int | None = None, source_type: str | None = None) -> None:
+    """Arka plan görevi için izole DB oturumu açar, taramayı çalıştırır ve oturumu kapatır."""
+    _bg_stop_event.clear()
+    db = SessionLocal()
+    try:
+        run_collection(db, limit=limit, source_type=source_type, stop_event=_bg_stop_event)
+    finally:
+        db.close()

@@ -1,6 +1,5 @@
 # app/schemas/vk.py
 from datetime import datetime
-from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Any, Literal
 
@@ -13,7 +12,6 @@ class SourceUpdate(BaseModel):
 
 class SourceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
     id: int
     source_type: str
     input_ref: str

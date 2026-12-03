@@ -72,7 +72,7 @@ def test_comments_endpoint_server_side_pagination(client, db, monkeypatch):
                 "comments": tree_items,
             }
 
-    monkeypatch.setattr("app.api.routes.VkClient", FakeCommentsClient)
+    monkeypatch.setattr("app.services.collector.VkClient", FakeCommentsClient)
 
     r1 = client.get(f"/api/posts/{post.id}/comments", params={"page": 1, "page_size": 2})
     assert r1.status_code == 200

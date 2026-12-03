@@ -15,6 +15,22 @@ from app.db.session import Base
 from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+class ScrapeRun(Base):
+    __tablename__ = "scrape_runs"
+    __table_args__ = (Index("ix_scrape_runs_started_at", "started_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)  # running, completed, partial, failed
+    added_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+
 class UserFollower(Base):
     __tablename__ = "user_followers"
     __table_args__ = (
@@ -22,21 +38,17 @@ class UserFollower(Base):
         Index("ix_user_followers_source_active", "source_id", "is_following"),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
-    source_id = Column(Integer, ForeignKey("sources.id", ondelete="CASCADE"), nullable=False, index=True)
-    vk_user_id = Column(BigInteger, nullable=False, index=True)
-    full_name = Column(String(255), nullable=False)
-    screen_name = Column(String(255), nullable=True)
-    photo_url = Column(Text, nullable=True)
-    profile_url = Column(Text, nullable=False)
-    is_following = Column(Boolean, nullable=False, default=True)
-    first_seen_at = Column(DateTime(timezone=True), nullable=False)
-    last_seen_at = Column(DateTime(timezone=True), nullable=False)
-    unfollowed_at = Column(DateTime(timezone=True), nullable=True)
-
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("sources.id", ondelete="CASCADE"), nullable=False, index=True)
+    vk_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    screen_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    photo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    profile_url: Mapped[str] = mapped_column(Text, nullable=False)
+    is_following: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    unfollowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 class Source(Base):
     __tablename__ = "sources"
@@ -82,19 +94,6 @@ class Post(Base):
 
     source: Mapped["Source"] = relationship("Source", back_populates="posts")
     comments: Mapped[list["Comment"]] = relationship("Comment",back_populates="post",cascade="all, delete-orphan")
-
-
-class ScrapeRun(Base):
-    __tablename__ = "scrape_runs"
-    __table_args__ = (Index("ix_scrape_runs_started_at", "started_at"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)  # running, completed, partial, failed
-    added_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 class Comment(Base):
     __tablename__ = "comments"
