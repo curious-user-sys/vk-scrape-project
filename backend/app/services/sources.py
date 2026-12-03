@@ -6,6 +6,7 @@ from app.models.vk import UserFollower
 from sqlalchemy import desc
 from app.exceptions.exceptions import DuplicateSourceError
 
+from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 def list_source_followers(
     db: Session,
     source_id: int,

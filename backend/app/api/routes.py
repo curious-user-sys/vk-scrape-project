@@ -27,6 +27,7 @@ from app.services.collector import (
     request_stop_collection,
     run_collection_bg,
 )
+from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
 

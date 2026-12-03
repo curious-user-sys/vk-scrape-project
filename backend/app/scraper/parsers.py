@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import html as html_lib
 import re
 from urllib.parse import urlparse
+from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 
 VK_SITE = "https://vk.ru"
 _VK_HOSTS = ("vk.com", "vk.ru", "vkontakte.ru")

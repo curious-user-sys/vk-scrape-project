@@ -1,14 +1,13 @@
 # app/services/collector.py
 from datetime import datetime, timezone
 import threading
-from sqlalchemy.orm import Session
 from app.db.session import SessionLocal
 from app.core.config import settings
 from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
-from backend.app.exceptions.exceptions import VkScraperError
 from app.scraper.vk_client import VkClient
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import desc
+from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 
 # Aktif tarama oturumunu thread-safe şekilde takip eden global durum
 _active_run_id: int | None = None
@@ -69,7 +68,7 @@ def request_stop_collection(db: Session) -> dict:
         db.commit()
         return {"stopped": True, "run_id": stale_run.id, "message": "Asılı kalan tarama kaydı kapatıldı."}
 
-    return {"stopped": False, "run_id": None, "message": "Durdurulacak aktif toplama"}
+    return {"stopped": False, "run_id": None, "message": "Durdurulacak aktif toplama işlemi bulunamadı."}
 
 # =============================================================================
 # 2. Veritabanı Kayıt ve Senkronizasyon (Persistence / Upsert)
@@ -311,6 +310,58 @@ def sync_user_followers(
 # 3. Ana Tarama Orkestrasyonu (Orchestration)
 # =============================================================================
 
+def _source_exists(db: Session, source_id: int) -> bool:
+    """Kaynağın veritabanında hâlâ durup durmadığını kontrol eder."""
+    return db.query(Source.id).filter(Source.id == source_id).first() is not None
+
+def _sync_user_source(
+    db: Session,
+    source: Source,
+    source_id: int,
+    source_owner_id: int,
+    vk_client: VkClient,
+    active_event: threading.Event,
+) -> bool:
+    """Kullanıcı kaynağını günceller; tarama durdurulursa veya kaynak kapalıysa True döner."""
+    fresh = vk_client.resolve_user(str(source_owner_id))
+    if active_event.is_set():
+        return True
+
+    extras = vk_client.fetch_user_extras(source_owner_id)
+    if active_event.is_set():
+        return True
+
+    try:
+        extras["followers"] = sync_user_followers(
+            db, source, vk_client, stop_event=active_event
+        )
+    except VkScraperError as exc:
+        extras["followers"] = {
+            "accessible": False,
+            "total": None,
+            "sample": [],
+            "error": str(exc),
+        }
+
+    if active_event.is_set():
+        return True
+
+    if not _source_exists(db, source_id):
+        db.rollback()
+        return True
+
+    profile_data = dict(fresh["profile_data"] or {})
+    profile_data["extras"] = extras
+
+    source.title = fresh["title"]
+    source.screen_name = fresh["screen_name"]
+    source.is_closed = fresh["is_closed"]
+    source.profile_data = profile_data
+    db.commit()
+
+    return bool(source.is_closed)
+
+
 def run_collection(
     db: Session,
     limit: int | None = None,
@@ -321,15 +372,18 @@ def run_collection(
     """Aktif kaynakları tarar ve özeti scrape_runs tablosuna yazar."""
     global _active_run_id, _active_stop_event
 
+    # Tarama ayarlarını ve bağımlılıkları hazırla
     post_limit = limit or settings.default_post_limit
     vk_client = client or VkClient()
     active_event = stop_event or threading.Event()
 
+    # Tarama oturum kaydını 'running' olarak başlat
     run = ScrapeRun(started_at=utcnow(), status="running", added_count=0, updated_count=0)
     db.add(run)
     db.commit()
     db.refresh(run)
 
+    # Aktif çalışmayı durdurma mekanizmasının erişebilmesi için kaydet
     with _state_lock:
         _active_run_id = run.id
         _active_stop_event = active_event
@@ -340,12 +394,14 @@ def run_collection(
     was_stopped = False
 
     try:
+        # Filtreye uyan aktif kaynakları çek
         q = db.query(Source).filter(Source.is_active.is_(True))
         if source_type in ("community", "user"):
             q = q.filter(Source.source_type == source_type)
         sources = q.all()
 
         for source in sources:
+            # Her kaynak öncesinde kullanıcı durdurma isteğini kontrol et
             if active_event.is_set():
                 was_stopped = True
                 break
@@ -354,77 +410,48 @@ def run_collection(
             source_owner_id = source.vk_owner_id
             source_label = f"{source.title} ({source_owner_id})"
 
-            if db.query(Source.id).filter(Source.id == source_id).first() is None:
+            # Kaynak tarama sırasında silinmiş olabilir
+            if not _source_exists(db, source_id):
                 continue
 
             try:
+                # Kullanıcı profillerinde önce profil/ekstra/takipçi senkronizasyonu yapılır
                 if source.source_type == "user":
-                    fresh = vk_client.resolve_user(str(source_owner_id))
+                    skip_posts = _sync_user_source(
+                        db, source, source_id, source_owner_id, vk_client, active_event
+                    )
                     if active_event.is_set():
                         was_stopped = True
                         break
-
-                    extras = vk_client.fetch_user_extras(source_owner_id)
-                    if active_event.is_set():
-                        was_stopped = True
-                        break
-
-                    try:
-                        extras["followers"] = sync_user_followers(
-                            db, source, vk_client, stop_event=active_event
-                        )
-                    except VkScraperError as exc:
-                        extras["followers"] = {
-                            "accessible": False,
-                            "total": None,
-                            "sample": [],
-                            "error": str(exc),
-                        }
-
-                    if active_event.is_set():
-                        was_stopped = True
-                        break
-
-                    if db.query(Source.id).filter(Source.id == source_id).first() is None:
-                        db.rollback()
+                    # Kapalı hesaplarda veya senkronizasyon atlandığında duvar gönderilerine geçme
+                    if skip_posts:
                         continue
 
-                    profile_data = dict(fresh["profile_data"] or {})
-                    profile_data["extras"] = extras
-
-                    source.title = fresh["title"]
-                    source.screen_name = fresh["screen_name"]
-                    source.is_closed = fresh["is_closed"]
-                    source.profile_data = profile_data
-                    db.commit()
-
-                    if source.is_closed:
-                        continue
-
-                if active_event.is_set():
-                    was_stopped = True
-                    break
-
-                if db.query(Source.id).filter(Source.id == source_id).first() is None:
+                # Kullanıcı senkronizasyonu sırasında kaynak silinmişse tekrar kontrol et
+                if not _source_exists(db, source_id):
                     continue
 
+                # Duvar gönderilerini çekip veritabanına ekle/güncelle
                 posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
                 added, updated = upsert_posts(db, source_id, posts_data)
                 db.commit()
                 total_added += added
                 total_updated += updated
             except Exception as exc:
+                # Tek bir kayıttaki hata tüm taramayı düşürmesin; kaydı geri alıp hatayı not et
                 db.rollback()
                 errors.append(f"{source_label}: {exc}")
 
         if was_stopped:
             errors.append("Toplama kullanıcı tarafından durduruldu.")
 
+        # Sonuç özetini scrape_runs kaydına yaz
         run.finished_at = utcnow()
         run.added_count = total_added
         run.updated_count = total_updated
         run.error_summary = "\n".join(errors) if errors else None
 
+        # Kısmi başarı, tam başarı veya başarısızlık durumunu belirle
         if was_stopped or (errors and (total_added > 0 or total_updated > 0 or len(errors) < len(sources))):
             run.status = "partial"
         elif not errors:
@@ -436,11 +463,13 @@ def run_collection(
         db.refresh(run)
         return run
     finally:
+        # Hata veya durdurma olsa bile global aktif çalışma referansını temizle
         with _state_lock:
             if _active_run_id == run.id:
                 _active_run_id = None
                 _active_stop_event = None
 
+                
 def run_collection_bg(limit: int | None = None, source_type: str | None = None) -> None:
     """Arka plan görevi için izole DB oturumu açar, taramayı çalıştırır ve oturumu kapatır."""
     _bg_stop_event.clear()

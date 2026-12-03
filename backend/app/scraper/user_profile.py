@@ -1,7 +1,6 @@
 from datetime import datetime, timezone
-
-from backend.app.exceptions.exceptions import VkNotFoundError, VkScraperError
 from app.scraper.parsers import VK_SITE, format_relative_label, parse_user_ref
+from app.exceptions.exceptions import VkScraperError, VkNotFoundError
 
 USER_FIELDS = (
     "activities,about,books,bdate,"

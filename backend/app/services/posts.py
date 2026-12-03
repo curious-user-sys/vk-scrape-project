@@ -6,7 +6,7 @@ from sqlalchemy import asc, desc
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.vk import Post, Source
-
+from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 
 def list_posts(
     db: Session,
