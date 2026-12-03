@@ -425,6 +425,7 @@ class VkClient:
                 "count": count,
                 "thread_items_count": thread_items_count,
                 "extended": 1,
+                "need_likes": 1
             },
         )
 
