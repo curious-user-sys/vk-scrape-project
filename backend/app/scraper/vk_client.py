@@ -11,12 +11,14 @@ from app.exceptions.exceptions import (
     VkScraperError,
     VkTransientError,
 )
-from app.scraper import s_community_profile, s_user_profile
-from app.scraper.parsers import parse_comment, parse_post
 
 class VkClient:
+    """VK API ile HTTP iletişimini, anonim token yönetimini ve retry akışını yönetir."""
+
     def __init__(self, request_delay: float | None = None, max_retries: int | None = None):
-        self.request_delay = settings.request_delay_seconds if request_delay is None else request_delay
+        self.request_delay = (
+            settings.request_delay_seconds if request_delay is None else request_delay
+        )
         self.max_retries = settings.max_retries if max_retries is None else max_retries
         self._session = cffi_requests.Session(impersonate="chrome")
         self._token_lock = threading.Lock()
@@ -30,7 +32,7 @@ class VkClient:
                 data={
                     "client_id": settings.vk_app_id,
                     "client_secret": settings.vk_app_secret,
-                    "scopes": settings.vk_api_anonymus_scopes,
+                    "scopes": settings.vk_anonymous_scopes,
                     "version": 1,
                     "app_id": settings.vk_app_id,
                 },
@@ -61,14 +63,18 @@ class VkClient:
             self._token, self._token_expires = self._mint_token()
             return self._token
 
-    def _call(self, method: str, params: dict) -> dict | list:
+    def call(self, method: str, params: dict) -> dict | list:
+        """Verilen VK API metodunu çağırır, hata kodlarını sınıflandırır ve geçici hatalarda retry yapar."""
         clean_params = {k: v for k, v in params.items() if v is not None}
         token_refreshed = False
 
         for attempt in range(1, self.max_retries + 1):
             try:
                 token = self._get_token()
-                url = f"{settings.vk_api_base}/method/{method}?v={settings.vk_api_version}&client_id={settings.vk_app_id}"
+                url = (
+                    f"{settings.vk_api_base}/method/{method}"
+                    f"?v={settings.vk_api_version}&client_id={settings.vk_app_id}"
+                )
                 resp = self._session.post(
                     url,
                     data={**clean_params, "access_token": token},
@@ -94,7 +100,9 @@ class VkClient:
                             continue
                         raise VkAuthError(f"VK yetkilendirme hatası ({code}): {msg}")
                     if code in settings.vk_error_not_found:
-                        raise VkNotFoundError(f"Erişilemeyen/bulunamayan kaynak ({code}): {msg}")
+                        raise VkNotFoundError(
+                            f"Erişilemeyen/bulunamayan kaynak ({code}): {msg}"
+                        )
                     if code in settings.vk_error_rate or code in settings.vk_error_transient:
                         raise VkTransientError(f"VK geçici hata ({code}): {msg}")
                     raise VkScraperError(f"VK API hatası ({code}): {msg}")
@@ -107,202 +115,9 @@ class VkClient:
                 raise
             except (VkTransientError, Exception) as exc:
                 if attempt == self.max_retries:
-                    raise VkTransientError(f"{method} başarısız ({self.max_retries} deneme): {exc}") from exc
+                    raise VkTransientError(
+                        f"{method} başarısız ({self.max_retries} deneme): {exc}"
+                    ) from exc
                 time.sleep(2 * attempt)
 
         raise VkTransientError(f"{method} için maksimum deneme aşıldı.")
-
-### ayrı görevler
-    def resolve_community(self, raw_input: str) -> dict:
-        """Topluluk URL/ID'sini doğrular ve VK meta verilerini döner."""
-        return s_community_profile.resolve_community(self, raw_input)
-
-    def search_communities(self, query: str, count: int = 8) -> list[dict]:
-        """catalog.getSearchGroups ile anonim token üzerinden topluluk arar."""
-        return s_community_profile.search_communities(self, query, count=count)
-
-### ayrı görevler
-    def resolve_user(self, raw_input: str) -> dict:
-        """Kullanıcı profilini s_community_profile üzerinden çözümler."""
-        return s_user_profile.resolve_user(self, raw_input)
-
-### ortak görevler
-    def fetch_posts(self, vk_owner_id: int, limit: int = 100) -> list[dict]:
-        """Sayfalı olarak en fazla `limit` güncel gönderi çeker."""
-        collected: list[dict] = []
-        offset = 0
-
-        while len(collected) < limit:
-            count = min(settings.vk_post_per_page, limit - len(collected))
-            resp = self._call("wall.get", {"owner_id": vk_owner_id, "offset": offset, "count": count})
-            items = resp.get("items") or []
-            if not items:
-                break
-
-            for raw in items:
-                collected.append(parse_post(raw, vk_owner_id))
-
-            offset += len(items)
-            total = resp.get("count")
-            if len(items) < count or (total is not None and offset >= int(total)):
-                break
-
-        return collected
-
-    def fetch_comments(
-        self,
-        owner_id: int,
-        post_id: int,
-        offset: int = 0,
-        count: int = 10,
-        thread_items_count: int = 10,
-    ) -> dict:
-        """Gönderi yorumlarını sayfalı çeker; varsa alt yorumları (thread) da dahil eder."""
-        resp = self._call(
-            "wall.getComments",
-            {
-                "owner_id": owner_id,
-                "post_id": post_id,
-                "offset": offset,
-                "count": count,
-                "thread_items_count": thread_items_count,
-                "extended": 1,
-                "need_likes": 1,
-            },
-        )
-
-        if not isinstance(resp, dict):
-            return {
-                "total_count": 0,
-                "current_level_count": 0,
-                "comments": [],
-                "flat_comments": [],
-            }
-
-        profiles_map: dict[int, str] = {}
-        groups_map: dict[int, str] = {}
-        self._merge_comment_entities(resp, profiles_map, groups_map)
-
-        raw_items = resp.get("items") or []
-        comments_tree: list[dict] = []
-        flat_comments: list[dict] = []
-
-        for raw_top in raw_items:
-            top_id = int(raw_top["id"])
-            thread_obj = raw_top.get("thread") if isinstance(raw_top.get("thread"), dict) else {}
-            reported_thread_count = int(thread_obj.get("count", 0))
-
-            raw_thread_items = self._fetch_remaining_thread_items(
-                owner_id=owner_id,
-                post_id=post_id,
-                top_comment_id=top_id,
-                initial_items=list(thread_obj.get("items") or []),
-                reported_thread_count=reported_thread_count,
-                profiles_map=profiles_map,
-                groups_map=groups_map,
-            )
-
-            parsed_top = parse_comment(
-                raw_top,
-                profiles_map=profiles_map,
-                groups_map=groups_map,
-                parent_vk_comment_id=None,
-                thread_count=reported_thread_count,
-            )
-
-            parsed_replies: list[dict] = []
-            for raw_reply in raw_thread_items:
-                parsed_reply = parse_comment(
-                    raw_reply,
-                    profiles_map=profiles_map,
-                    groups_map=groups_map,
-                    parent_vk_comment_id=top_id,
-                    thread_count=0,
-                )
-                parsed_replies.append(parsed_reply)
-                flat_comments.append(parsed_reply)
-
-            flat_comments.append(parsed_top)
-            comments_tree.append({**parsed_top, "replies": parsed_replies})
-
-        return {
-            "total_count": int(resp.get("count", len(raw_items))),
-            "current_level_count": int(resp.get("current_level_count", len(raw_items))),
-            "comments": comments_tree,
-            "flat_comments": flat_comments,
-        }
-    
-    @staticmethod
-    def _merge_comment_entities(
-        resp: dict,
-        profiles_map: dict[int, str],
-        groups_map: dict[int, str],
-    ) -> None:
-        """Yanıttaki profil ve topluluk isimlerini mevcut haritalara işler."""
-        for p in resp.get("profiles") or []:
-            pid = p.get("id")
-            if pid is not None and int(pid) not in profiles_map:
-                full_name = " ".join(
-                    part for part in (p.get("first_name"), p.get("last_name")) if part
-                )
-                profiles_map[int(pid)] = full_name or f"id{pid}"
-
-        for g in resp.get("groups") or []:
-            gid = g.get("id")
-            if gid is not None and int(gid) not in groups_map:
-                groups_map[int(gid)] = g.get("name") or f"club{gid}"
-
-    def _fetch_remaining_thread_items(
-        self,
-        owner_id: int,
-        post_id: int,
-        top_comment_id: int,
-        initial_items: list[dict],
-        reported_thread_count: int,
-        profiles_map: dict[int, str],
-        groups_map: dict[int, str],
-    ) -> list[dict]:
-        """Bir yorumun satır içi gelen alt yorumlarından fazlasını sayfalı çeker."""
-        thread_items = list(initial_items)
-        if reported_thread_count <= len(thread_items):
-            return thread_items
-
-        seen_ids = {
-            int(item["id"])
-            for item in thread_items
-            if isinstance(item, dict) and item.get("id") is not None
-        }
-        extra_offset = len(thread_items)
-
-        while extra_offset < reported_thread_count:
-            thread_resp = self._call(
-                "wall.getComments",
-                {
-                    "owner_id": owner_id,
-                    "post_id": post_id,
-                    "comment_id": top_comment_id,
-                    "offset": extra_offset,
-                    "count": 100,
-                    "extended": 1,
-                },
-            )
-            if not isinstance(thread_resp, dict):
-                break
-
-            self._merge_comment_entities(thread_resp, profiles_map, groups_map)
-
-            extra_batch = thread_resp.get("items") or []
-            if not extra_batch:
-                break
-
-            for item in extra_batch:
-                iid = item.get("id") if isinstance(item, dict) else None
-                if iid is not None and int(iid) not in seen_ids:
-                    seen_ids.add(int(iid))
-                    thread_items.append(item)
-
-            if len(extra_batch) < 100:
-                break
-            extra_offset += len(extra_batch)
-
-        return thread_items

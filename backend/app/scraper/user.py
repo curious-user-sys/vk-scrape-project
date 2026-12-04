@@ -1,6 +1,9 @@
+# app/scraper/user.py
 from datetime import datetime, timezone
-from app.scraper.parsers import VK_SITE, format_relative_label, parse_user_ref
-from app.exceptions.exceptions import VkScraperError, VkNotFoundError
+
+from app.core.config import settings
+from app.exceptions.exceptions import VkNotFoundError, VkScraperError
+from app.scraper.parsers import format_relative_label, parse_user_ref
 
 USER_FIELDS = (
     "activities,about,books,bdate,"
@@ -16,12 +19,14 @@ USER_FIELDS = (
     "can_access_closed,country,deactivated"
 )
 
-def _fetch_user_media_and_subscriptions(vk_client, user_id: int) -> dict:
+
+def _fetch_user_media_and_subscriptions(client, user_id: int) -> dict:
     """Takipçiler HARİÇ fotoğraf, video ve topluluk aboneliklerini çeker."""
+    site = settings.vk_api_origin
     extras: dict = {}
 
     try:
-        p_resp = vk_client._call(
+        p_resp = client.call(
             "photos.getAll",
             {"owner_id": user_id, "offset": 0, "count": 10, "photo_sizes": 1},
         )
@@ -34,7 +39,7 @@ def _fetch_user_media_and_subscriptions(vk_client, user_id: int) -> dict:
                     {
                         "id": item.get("id"),
                         "url": best["url"],
-                        "link": f"{VK_SITE}/photo{user_id}_{item.get('id')}",
+                        "link": f"{site}/photo{user_id}_{item.get('id')}",
                     }
                 )
         extras["photos"] = {"accessible": True, "total": p_resp.get("count", 0), "sample": photos}
@@ -42,13 +47,13 @@ def _fetch_user_media_and_subscriptions(vk_client, user_id: int) -> dict:
         extras["photos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
 
     try:
-        v_resp = vk_client._call("video.get", {"owner_id": user_id, "offset": 0, "count": 10})
+        v_resp = client.call("video.get", {"owner_id": user_id, "offset": 0, "count": 10})
         videos = [
             {
                 "id": item.get("id"),
                 "title": item.get("title") or "Video",
                 "views": item.get("views"),
-                "link": f"{VK_SITE}/video{item.get('owner_id')}_{item.get('id')}",
+                "link": f"{site}/video{item.get('owner_id')}_{item.get('id')}",
             }
             for item in (v_resp.get("items") or [])
         ]
@@ -56,27 +61,28 @@ def _fetch_user_media_and_subscriptions(vk_client, user_id: int) -> dict:
     except VkScraperError as exc:
         extras["videos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
 
-    extras["subscriptions"] = fetch_user_subscribed_communities(vk_client, user_id)
+    extras["subscriptions"] = fetch_user_subscriptions(client, user_id)
     return extras
 
-def iter_resolve_user(vk_client, raw_input: str):
+def iter_resolve_user(client, raw_input: str):
     """
     Kullanıcı verisini aşamalı yield eder:
     1) 'card'    -> temel kart bilgileri
     2) 'profile' -> zenginleştirilmiş profil alanları
     3) 'extras'  -> takipçiler hariç foto/video/abonelikler
     """
+    site = settings.vk_api_origin
     ref = parse_user_ref(raw_input)
     user_id = ref["id"]
     if user_id is None:
-        resolved = vk_client._call("utils.resolveScreenName", {"screen_name": ref["screen_name"]})
+        resolved = client.call("utils.resolveScreenName", {"screen_name": ref["screen_name"]})
         if not isinstance(resolved, dict) or not resolved.get("object_id"):
             raise VkNotFoundError(f"'{ref['screen_name']}' bulunamadı.")
         if resolved.get("type") != "user":
             raise ValueError("Girilen adres bir kişi değil, topluluk.")
         user_id = int(resolved["object_id"])
 
-    users = vk_client._call("users.get", {"user_ids": user_id, "fields": USER_FIELDS})
+    users = client.call("users.get", {"user_ids": user_id, "fields": USER_FIELDS})
     if not isinstance(users, list) or not users:
         raise VkNotFoundError(f"Kullanıcı bulunamadı: {user_id}")
 
@@ -91,7 +97,7 @@ def iter_resolve_user(vk_client, raw_input: str):
         "vk_owner_id": uid,
         "screen_name": screen_name,
         "title": full_name,
-        "url": f"{VK_SITE}/{screen_name}" if screen_name else f"{VK_SITE}/id{uid}",
+        "url": f"{site}/{screen_name}" if screen_name else f"{site}/id{uid}",
         "is_closed": bool(u.get("is_closed")),
         "profile_data": {
             "photo": u.get("photo_max") or u.get("photo_200") or u.get("photo_100"),
@@ -134,11 +140,7 @@ def iter_resolve_user(vk_client, raw_input: str):
         raw_langs = u["personal"].get("langs") or []
         langs = [str(x) for x in raw_langs if x]
 
-    enriched_relatives, enriched_career = enrich_user_profile_relations(
-        vk_client,
-        u,
-        site_url=VK_SITE,
-    )
+    enriched_relatives, enriched_career = enrich_user_relations(client, u, site_url=site)
 
     profile_data = {
         **base_card["profile_data"],
@@ -212,23 +214,26 @@ def iter_resolve_user(vk_client, raw_input: str):
     }
     yield {"stage": "profile", "data": {**base_card, "profile_data": profile_data}}
 
-    extras = _fetch_user_media_and_subscriptions(vk_client, uid)
+    extras = _fetch_user_media_and_subscriptions(client, uid)
     yield {
         "stage": "extras",
         "data": {**base_card, "profile_data": {**profile_data, "extras": extras}},
     }
 
-def resolve_user(vk_client, raw_input: str) -> dict:
+
+def resolve_user(client, raw_input: str) -> dict:
     """Tüm aşamaları tüketip son profil sözlüğünü döner."""
     latest: dict = {}
-    for event in iter_resolve_user(vk_client, raw_input):
+    for event in iter_resolve_user(client, raw_input):
         latest = event["data"]
     return latest
 
-def fetch_user_subscribed_communities(
-    vk_client, user_id: int, max_items: int = 200, page_size: int = 100
+
+def fetch_user_subscriptions(
+    client, user_id: int, max_items: int = 200, page_size: int = 100
 ) -> dict:
     """Açık bir kullanıcının üye/abone olduğu toplulukları sayfalı çeker."""
+    site = settings.vk_api_origin
     groups_list: list[dict] = []
     total: int | None = None
     offset = 0
@@ -236,7 +241,7 @@ def fetch_user_subscribed_communities(
     try:
         while len(groups_list) < max_items:
             take = min(page_size, max_items - len(groups_list))
-            resp = vk_client._call(
+            resp = client.call(
                 "groups.get",
                 {
                     "user_id": int(user_id),
@@ -266,7 +271,7 @@ def fetch_user_subscribed_communities(
                         "id": gid,
                         "name": g.get("name") or f"club{gid}",
                         "screen_name": screen_name,
-                        "url": f"{VK_SITE}/{screen_name}" if screen_name else f"{VK_SITE}/club{gid}",
+                        "url": f"{site}/{screen_name}" if screen_name else f"{site}/club{gid}",
                         "members_count": g.get("members_count"),
                         "activity": g.get("activity"),
                     }
@@ -298,11 +303,13 @@ def fetch_user_subscribed_communities(
             "error": str(exc),
         }
 
-def fetch_user_followers_pageinated(
-    vk_client, user_id: int, offset: int = 0, count: int = 200
+
+def fetch_user_followers_page(
+    client, user_id: int, offset: int = 0, count: int = 200
 ) -> tuple[int | None, list[dict]]:
     """users.getFollowers çağrısını verilen offset ve count ile yapar."""
-    resp = vk_client._call(
+    site = settings.vk_api_origin
+    resp = client.call(
         "users.getFollowers",
         {
             "user_id": user_id,
@@ -329,7 +336,7 @@ def fetch_user_followers_pageinated(
                     "full_name": full_name or f"id{uid_int}",
                     "screen_name": screen,
                     "photo_url": item.get("photo_50"),
-                    "profile_url": f"{VK_SITE}/{screen or f'id{uid_int}'}",
+                    "profile_url": f"{site}/{screen or f'id{uid_int}'}",
                 }
             )
         elif isinstance(item, (int, str)) and str(item).isdigit():
@@ -340,22 +347,24 @@ def fetch_user_followers_pageinated(
                     "full_name": f"id{uid_int}",
                     "screen_name": None,
                     "photo_url": None,
-                    "profile_url": f"{VK_SITE}/id{uid_int}",
+                    "profile_url": f"{site}/id{uid_int}",
                 }
             )
 
     return total, parsed
 
-def enrich_user_profile_relations(
-    vk_client,
+
+def enrich_user_relations(
+    client,
     u: dict,
-    site_url: str = VK_SITE,
+    site_url: str | None = None,
     known_users: dict[int, dict] | None = None,
     known_groups: dict[int, dict] | None = None,
     known_cities: dict[int, str] | None = None,
     known_countries: dict[int, str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """relatives ve career alanlarındaki ID'leri isim/URL ile zenginleştirir."""
+    site = site_url or settings.vk_api_origin
     users_cache: dict[int, dict] = dict(known_users or {})
     groups_cache: dict[int, dict] = dict(known_groups or {})
     cities_cache: dict[int, str] = dict(known_cities or {})
@@ -364,14 +373,13 @@ def enrich_user_profile_relations(
     raw_relatives = [r for r in (u.get("relatives") or []) if isinstance(r, dict)]
     raw_career = [c for c in (u.get("career") or []) if isinstance(c, dict)]
 
-    # 1. Eksik yakın kullanıcı ID'lerini topla ve toplu çek
     rel_ids = {
         int(r["id"])
         for r in raw_relatives
         if r.get("id") is not None and int(r["id"]) not in users_cache
     }
     if rel_ids:
-        fetched_users = vk_client._call(
+        fetched_users = client.call(
             "users.get",
             {
                 "user_ids": ",".join(str(i) for i in sorted(rel_ids)),
@@ -383,7 +391,6 @@ def enrich_user_profile_relations(
                 if isinstance(item, dict) and item.get("id") is not None:
                     users_cache[int(item["id"])] = item
 
-    # 2. Eksik kariyer group_id, city_id ve country_id değerlerini topla
     group_ids = {
         int(c["group_id"])
         for c in raw_career
@@ -406,7 +413,7 @@ def enrich_user_profile_relations(
         countries_cache[int(u["country"]["id"])] = str(u["country"]["title"])
 
     if group_ids:
-        fetched_groups = vk_client._call(
+        fetched_groups = client.call(
             "groups.getById",
             {"group_ids": ",".join(str(i) for i in sorted(group_ids))},
         )
@@ -421,7 +428,7 @@ def enrich_user_profile_relations(
                     groups_cache[int(g["id"])] = g
 
     if city_ids:
-        fetched_cities = vk_client._call(
+        fetched_cities = client.call(
             "database.getCitiesById",
             {"city_ids": ",".join(str(i) for i in sorted(city_ids))},
         )
@@ -431,7 +438,7 @@ def enrich_user_profile_relations(
                     cities_cache[int(item["id"])] = str(item["title"])
 
     if country_ids:
-        fetched_countries = vk_client._call(
+        fetched_countries = client.call(
             "database.getCountriesById",
             {"country_ids": ",".join(str(i) for i in sorted(country_ids))},
         )
@@ -440,7 +447,6 @@ def enrich_user_profile_relations(
                 if isinstance(item, dict) and item.get("id") is not None and item.get("title"):
                     countries_cache[int(item["id"])] = str(item["title"])
 
-    # 3. Zenginleştirilmiş dizileri oluştur
     enriched_relatives: list[dict] = []
     for r in raw_relatives:
         item = dict(r)
@@ -453,8 +459,8 @@ def enrich_user_profile_relations(
             or None
         )
         item["name"] = full_name
-        item["url"] = f"{site_url}/{slug}" if slug else None
-        item["display"] = format_relative_label(r, users_cache, site_url)
+        item["url"] = f"{site}/{slug}" if slug else None
+        item["display"] = format_relative_label(r, users_cache, site)
         enriched_relatives.append(item)
 
     enriched_career: list[dict] = []
@@ -468,7 +474,7 @@ def enrich_user_profile_relations(
         if grp.get("name"):
             item["group_name"] = grp["name"]
             g_slug = grp.get("screen_name") or f"club{gid}"
-            item["group_url"] = f"{site_url}/{g_slug}"
+            item["group_url"] = f"{site}/{g_slug}"
         if cid is not None and cid in cities_cache:
             item["city_name"] = cities_cache[cid]
         if cnt_id is not None and cnt_id in countries_cache:
@@ -493,5 +499,3 @@ def enrich_user_profile_relations(
         enriched_career.append(item)
 
     return enriched_relatives, enriched_career
-
-#

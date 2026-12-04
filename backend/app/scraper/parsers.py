@@ -1,10 +1,11 @@
+# app/scraper/parsers.py
 from datetime import datetime, timezone
 import html as html_lib
 import re
 from urllib.parse import urlparse
-from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 
-VK_SITE = "https://vk.ru"
+from app.core.config import settings
+
 _VK_HOSTS = ("vk.com", "vk.ru", "vkontakte.ru")
 _SCREEN_NAME_RE = re.compile(r"^[A-Za-z0-9_.]{2,32}$")
 _NUMERIC_ALIAS_RE = re.compile(r"^(club|public|event)(\d{1,12})$", re.I)
@@ -112,6 +113,7 @@ def parse_user_ref(raw_input: str) -> dict:
 
 
 def parse_post(raw: dict, owner_id: int) -> dict:
+    site = settings.vk_api_origin
     post_id = int(raw["id"])
 
     copy_history = raw.get("copy_history") or []
@@ -123,11 +125,7 @@ def parse_post(raw: dict, owner_id: int) -> dict:
 
     own_text = raw.get("text")
     repost_text = repost.get("text") if repost else None
-    chosen_text = (
-        own_text
-        if isinstance(own_text, str) and own_text.strip()
-        else repost_text
-    )
+    chosen_text = own_text if isinstance(own_text, str) and own_text.strip() else repost_text
     clean_text = html_lib.unescape(chosen_text).strip() if isinstance(chosen_text, str) else None
 
     ts = raw.get("date")
@@ -176,7 +174,7 @@ def parse_post(raw: dict, owner_id: int) -> dict:
             item["title"] = body.get("title")
         elif att_type == "video":
             item["title"] = body.get("title")
-            item["url"] = f"{VK_SITE}/video{body.get('owner_id')}_{body.get('id')}"
+            item["url"] = f"{site}/video{body.get('owner_id')}_{body.get('id')}"
         elif att_type == "doc":
             item["title"] = body.get("title")
             item["url"] = body.get("url")
@@ -185,7 +183,7 @@ def parse_post(raw: dict, owner_id: int) -> dict:
 
     return {
         "vk_post_id": post_id,
-        "url": f"{VK_SITE}/wall{owner_id}_{post_id}",
+        "url": f"{site}/wall{owner_id}_{post_id}",
         "text": clean_text or None,
         "published_at": published_at,
         "likes_count": int((raw.get("likes") or {}).get("count", 0)),
@@ -203,6 +201,7 @@ def parse_comment(
     parent_vk_comment_id: int | None = None,
     thread_count: int = 0,
 ) -> dict:
+    site = settings.vk_api_origin
     profiles = profiles_map or {}
     groups = groups_map or {}
 
@@ -229,14 +228,10 @@ def parse_comment(
     )
 
     raw_reply_comment = raw.get("reply_to_comment")
-    reply_to_vk_comment_id = (
-        int(raw_reply_comment) if raw_reply_comment is not None else None
-    )
+    reply_to_vk_comment_id = int(raw_reply_comment) if raw_reply_comment is not None else None
 
     raw_reply_user = raw.get("reply_to_user")
-    reply_to_vk_user_id = (
-        int(raw_reply_user) if raw_reply_user is not None else None
-    )
+    reply_to_vk_user_id = int(raw_reply_user) if raw_reply_user is not None else None
 
     attachments: list[dict] = []
     for att in raw.get("attachments") or []:
@@ -248,16 +243,14 @@ def parse_comment(
         if att_type == "photo":
             sizes = body.get("sizes") or []
             if sizes:
-                best = max(
-                    sizes, key=lambda s: (s.get("width", 0), s.get("height", 0))
-                )
+                best = max(sizes, key=lambda s: (s.get("width", 0), s.get("height", 0)))
                 item["url"] = best.get("url")
         elif att_type == "link":
             item["url"] = body.get("url")
             item["title"] = body.get("title")
         elif att_type == "video":
             item["title"] = body.get("title")
-            item["url"] = f"{VK_SITE}/video{body.get('owner_id')}_{body.get('id')}"
+            item["url"] = f"{site}/video{body.get('owner_id')}_{body.get('id')}"
         elif att_type == "doc":
             item["title"] = body.get("title")
             item["url"] = body.get("url")
