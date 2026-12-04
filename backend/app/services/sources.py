@@ -7,13 +7,8 @@ from app.models.vk import Source, UserFollower
 from app.scraper.vk_client import VkClient
 from app.services.collector import upsert_user_followers
 from app.scraper.s_user_profile import iter_resolve_user
-
-def get_source(db: Session, source_id: int) -> Source:
-    """ID'ye göre kaynağı döner; bulunamazsa LookupError fırlatır."""
-    source = db.query(Source).filter(Source.id == source_id).first()
-    if not source:
-        raise LookupError("Kaynak bulunamadı.")
-    return source
+from app.scraper.s_user_profile import fetch_user_followers_pageinated, iter_resolve_user
+from app.exceptions.exceptions import VkScraperError 
 
 def list_users_followers(
     db: Session,
@@ -72,12 +67,15 @@ def stream_create_source(
     input_ref: str,
     source_type: str = "community",
     client: VkClient | None = None,
+    max_follower_pages: int = 10,
+    follower_page_size: int = 200,
 ):
     """
     Kullanıcı kaynağını aşamalı oluşturur ve her adımda güncel `Source` kaydını yield eder:
     - 'card'    : kart anında DB'ye yazılır ve ekrana düşer
     - 'profile' : profil detay alanları güncellenir
     - 'extras'  : takipçiler hariç foto/video/abonelikler güncellenir
+    - 'followers' : extras'tan sonra takipçiler sayfalı çekilip UserFollower tablosuna yazılır
     Topluluk kaynağı için tek aşamada 'complete' üretir.
     """
     vk_client = client or VkClient()
@@ -142,31 +140,70 @@ def stream_create_source(
         source = current
         yield {"stage": stage, "data": source}
 
-# def create_source(
-#     db: Session,
-#     *,
-#     input_ref: str,
-#     source_type: str = "community",
-#     client: VkClient | None = None,
-# ) -> Source:
-#     """VK kaynağını çözümler, mükerrer değilse veritabanına kaydeder."""
-#     vk_client = client or VkClient()
+    if source is None:
+        return
 
-#     if source_type == "user":
-#         info = vk_client.resolve_user(input_ref)
-#     else:
-#         info = vk_client.resolve_community(input_ref)
-#         info["source_type"] = "community"
+    # extras yield edildikten sonra takipçileri sayfalı çekip DB'ye kademeli yaz
+    offset = 0
+    total_reported: int | None = None
+    fetched_count = 0
 
-#     existing = db.query(Source).filter(Source.vk_owner_id == info["vk_owner_id"]).first()
-#     if existing:
-#         raise DuplicateSourceError("Bu VK kaynağı zaten kayıtlı.")
+    for _ in range(max_follower_pages):
+        current = db.query(Source).filter(Source.id == source.id).first()
+        if not current:
+            return
 
-#     source = Source(input_ref=input_ref.strip(), **info)
-#     db.add(source)
-#     db.commit()
-#     db.refresh(source)
-#     return source
+        try:
+            f_total, batch = fetch_user_followers_pageinated(
+                vk_client, current.vk_owner_id, offset=offset, count=follower_page_size
+            )
+        except VkScraperError as exc:
+            profile_dict = dict(current.profile_data or {})
+            extras_dict = dict(profile_dict.get("extras") or {})
+            extras_dict["followers"] = {
+                "accessible": False,
+                "total": total_reported,
+                "stored_total": db.query(UserFollower).filter(UserFollower.source_id == current.id).count(),
+                "fetched_in_run": fetched_count,
+                "error": str(exc),
+            }
+            profile_dict["extras"] = extras_dict
+            current.profile_data = profile_dict
+            db.commit()
+            db.refresh(current)
+            source = current
+            yield {"stage": "followers", "data": source}
+            break
+
+        if total_reported is None and f_total is not None:
+            total_reported = f_total
+
+        if not batch:
+            break
+
+        fetched_count += len(batch)
+        followers_summary = upsert_user_followers(
+            db,
+            current.id,
+            batch,
+            total_reported=total_reported,
+            fetched_in_run=fetched_count,
+        )
+
+        profile_dict = dict(current.profile_data or {})
+        extras_dict = dict(profile_dict.get("extras") or {})
+        extras_dict["followers"] = followers_summary
+        profile_dict["extras"] = extras_dict
+        current.profile_data = profile_dict
+
+        db.commit()
+        db.refresh(current)
+        source = current
+        yield {"stage": "followers", "data": source}
+
+        if len(batch) < follower_page_size:
+            break
+        offset += len(batch)
 
 def create_source(
     db: Session,

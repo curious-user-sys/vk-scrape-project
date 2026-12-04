@@ -659,14 +659,97 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
     setSourceErr(null);
   };
 
-  const addSourceByRef = async (refValue: string) => {
+const addSourceByRef = async (refValue: string) => {
     setAddingSource(true);
     setSourceErr(null);
     try {
-      await api.createSource(refValue, activeTab);
-      setNewRef("");
-      setSuggestions([]);
-      await loadOverviewAndSources();
+      if (activeTab === "user") {
+        const baseUrl = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+        const res = await fetch(`${baseUrl}/api/sources/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ input_ref: refValue, source_type: "user" }),
+        });
+
+        if (!res.ok) {
+          let msg = `HTTP ${res.status}`;
+          try {
+            const err = await res.json();
+            if (err?.detail) msg = String(err.detail);
+          } catch {
+            // yoksay
+          }
+          throw new Error(msg);
+        }
+
+        if (!res.body) {
+          throw new Error("Akış yanıtı alınamadı.");
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+
+            const parsed = JSON.parse(trimmed) as {
+              stage?: string;
+              data?: Source;
+              detail?: string;
+            };
+
+            if (parsed.stage === "error") {
+              throw new Error(parsed.detail || "Kişi eklenemedi.");
+            }
+
+            if (parsed.data) {
+              const updatedSrc = parsed.data;
+              setSources((prev) => {
+                const exists = prev.some((item) => item.id === updatedSrc.id);
+                if (exists) {
+                  return prev.map((item) => (item.id === updatedSrc.id ? updatedSrc : item));
+                }
+                return [updatedSrc, ...prev];
+              });
+              setSelectedUser((prev) =>
+                prev && prev.id === updatedSrc.id ? updatedSrc : prev
+              );
+
+              if (parsed.stage === "followers" && selectedUser?.id === updatedSrc.id) {
+                const followersRes = await api.getSourceFollowers(updatedSrc.id, {
+                  page: 1,
+                  page_size: 25,
+                });
+                setDbFollowers(
+                  Array.isArray(followersRes)
+                    ? followersRes
+                    : followersRes?.items ?? []
+                );
+              }
+            }
+          }
+        }
+
+        setNewRef("");
+        setSuggestions([]);
+        const ov = await api.getOverview("user");
+        setOverview(ov);
+      } else {
+        await api.createSource(refValue, activeTab);
+        setNewRef("");
+        setSuggestions([]);
+        await loadOverviewAndSources();
+      }
     } catch (err) {
       setSourceErr(
         err instanceof Error

@@ -133,7 +133,7 @@ def create_source_stream(payload: SourceCreate):
                 data = event.get("data")
                 serialized = (
                     SourceOut.model_validate(data).model_dump(mode="json")
-                    if stage in ("card", "profile", "extras") and data is not None
+                    if stage in ("card", "profile", "extras", "followers") and data is not None
                     else data
                 )
                 yield json.dumps({"stage": stage, "data": serialized}, ensure_ascii=False) + "\n"
