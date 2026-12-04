@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 from app.exceptions.exceptions import DuplicateSourceError
 from app.models.vk import Source, UserFollower
 from app.scraper.vk_client import VkClient
-
+from app.services.collector import upsert_user_followers
+from app.scraper.s_user_profile import iter_resolve_user
 
 def get_source(db: Session, source_id: int) -> Source:
     """ID'ye göre kaynağı döner; bulunamazsa LookupError fırlatır."""
@@ -14,7 +15,7 @@ def get_source(db: Session, source_id: int) -> Source:
         raise LookupError("Kaynak bulunamadı.")
     return source
 
-def list_source_followers(
+def list_users_followers(
     db: Session,
     source_id: int,
     *,
@@ -65,6 +66,108 @@ def list_source_followers(
         ],
     }
 
+def stream_create_source(
+    db: Session,
+    *,
+    input_ref: str,
+    source_type: str = "community",
+    client: VkClient | None = None,
+):
+    """
+    Kullanıcı kaynağını aşamalı oluşturur ve her adımda güncel `Source` kaydını yield eder:
+    - 'card'    : kart anında DB'ye yazılır ve ekrana düşer
+    - 'profile' : profil detay alanları güncellenir
+    - 'extras'  : takipçiler hariç foto/video/abonelikler güncellenir
+    Topluluk kaynağı için tek aşamada 'complete' üretir.
+    """
+    vk_client = client or VkClient()
+    cleaned_ref = input_ref.strip()
+
+    if source_type != "user":
+        source = create_source(
+            db,
+            input_ref=cleaned_ref,
+            source_type="community",
+            client=vk_client,
+        )
+        yield {"stage": "complete", "data": source}
+        return
+
+    source: Source | None = None
+
+    for event in iter_resolve_user(vk_client, cleaned_ref):
+        stage = event.get("stage")
+        payload = event.get("data") or {}
+
+        if stage == "card":
+            existing = (
+                db.query(Source)
+                .filter(Source.vk_owner_id == payload["vk_owner_id"])
+                .first()
+            )
+            if existing:
+                raise DuplicateSourceError("Bu VK kaynağı zaten kayıtlı.")
+
+            source = Source(input_ref=cleaned_ref, **payload)
+            db.add(source)
+            db.commit()
+            db.refresh(source)
+            yield {"stage": "card", "data": source}
+            continue
+
+        if source is None:
+            continue
+
+        current = db.query(Source).filter(Source.id == source.id).first()
+        if not current:
+            return
+
+        current.title = payload.get("title", current.title)
+        current.screen_name = payload.get("screen_name", current.screen_name)
+        current.url = payload.get("url", current.url)
+        current.is_closed = bool(payload.get("is_closed", current.is_closed))
+
+        existing_profile = dict(current.profile_data or {})
+        incoming_profile = dict(payload.get("profile_data") or {})
+        merged_profile = {**existing_profile, **incoming_profile}
+
+        if "extras" in existing_profile and "followers" in (existing_profile["extras"] or {}):
+            merged_extras = dict(merged_profile.get("extras") or {})
+            merged_extras["followers"] = existing_profile["extras"]["followers"]
+            merged_profile["extras"] = merged_extras
+
+        current.profile_data = merged_profile
+        db.commit()
+        db.refresh(current)
+        source = current
+        yield {"stage": stage, "data": source}
+
+# def create_source(
+#     db: Session,
+#     *,
+#     input_ref: str,
+#     source_type: str = "community",
+#     client: VkClient | None = None,
+# ) -> Source:
+#     """VK kaynağını çözümler, mükerrer değilse veritabanına kaydeder."""
+#     vk_client = client or VkClient()
+
+#     if source_type == "user":
+#         info = vk_client.resolve_user(input_ref)
+#     else:
+#         info = vk_client.resolve_community(input_ref)
+#         info["source_type"] = "community"
+
+#     existing = db.query(Source).filter(Source.vk_owner_id == info["vk_owner_id"]).first()
+#     if existing:
+#         raise DuplicateSourceError("Bu VK kaynağı zaten kayıtlı.")
+
+#     source = Source(input_ref=input_ref.strip(), **info)
+#     db.add(source)
+#     db.commit()
+#     db.refresh(source)
+#     return source
+
 def create_source(
     db: Session,
     *,
@@ -87,6 +190,21 @@ def create_source(
 
     source = Source(input_ref=input_ref.strip(), **info)
     db.add(source)
+    db.flush()
+
+    if source.source_type == "user":
+        extras = (source.profile_data or {}).get("extras") or {}
+        followers_block = extras.get("followers") or {}
+        initial_followers = followers_block.get("items") or followers_block.get("sample") or []
+        if initial_followers:
+            upsert_user_followers(
+                db,
+                source.id,
+                initial_followers,
+                total_reported=followers_block.get("total"),
+                fetched_in_run=followers_block.get("fetched"),
+            )
+
     db.commit()
     db.refresh(source)
     return source
@@ -112,4 +230,3 @@ def delete_source(db: Session, source_id: int) -> None:
 def list_sources(db: Session) -> list[Source]:
     """Tüm kaynakları en yeni eklenenden eskiye doğru döner."""
     return db.query(Source).order_by(desc(Source.created_at)).all()
-

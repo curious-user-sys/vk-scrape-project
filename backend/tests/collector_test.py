@@ -3,7 +3,6 @@ from app.models.vk import Comment, Post, Source, UserFollower
 from app.scraper.vk_client import VkTransientError
 from app.services.collector import (
     run_collection,
-    sync_user_followers,
     upsert_comments,
     upsert_posts,
 )

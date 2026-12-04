@@ -131,7 +131,6 @@ class VkClient:
 
         raise VkTransientError(f"{method} için maksimum deneme aşıldı.")
 
-
 ### ayrı görevler
     def resolve_community(self, raw_input: str) -> dict:
         """Topluluk URL/ID'sini doğrular ve VK meta verilerini döner."""
@@ -146,28 +145,8 @@ class VkClient:
         """Kullanıcı profilini s_community_profile üzerinden çözümler."""
         return s_user_profile.resolve_user(self, raw_input)
 
-    def fetch_user_extras(self, user_id: int) -> dict:
-        """Kullanıcının ekstra verilerini s_user_profile üzerinden çeker."""
-        return s_user_profile.fetch_user_extras(self, user_id)
-    
-    def fetch_user_subscriptions_groups(
-        self, user_id: int, max_items: int = 200, page_size: int = 100
-    ) -> dict:
-        """Açık bir kullanıcının üye/abone olduğu toplulukları sayfalı çeker."""
-        return s_user_profile.fetch_user_subscriptions_groups(
-            self, user_id, max_items=max_items, page_size=page_size
-        )
-
-    def fetch_all_followers_page(
-        self, user_id: int, offset: int = 0, count: int = 200
-    ) -> tuple[int | None, list[dict]]:
-        """users.getFollowers çağrısını verilen offset ve count ile yapar."""
-        return s_user_profile.fetch_all_followers_page(
-            self, user_id, offset=offset, count=count
-        )
-
 ### ortak görevler
-    def fetch_wall_posts(self, vk_owner_id: int, limit: int = 100) -> list[dict]:
+    def fetch_posts(self, vk_owner_id: int, limit: int = 100) -> list[dict]:
         """Sayfalı olarak en fazla `limit` güncel gönderi çeker."""
         collected: list[dict] = []
         offset = 0
@@ -189,83 +168,7 @@ class VkClient:
 
         return collected
 
-
-    @staticmethod
-    def _merge_comment_entities(
-        resp: dict,
-        profiles_map: dict[int, str],
-        groups_map: dict[int, str],
-    ) -> None:
-        """Yanıttaki profil ve topluluk isimlerini mevcut haritalara işler."""
-        for p in resp.get("profiles") or []:
-            pid = p.get("id")
-            if pid is not None and int(pid) not in profiles_map:
-                full_name = " ".join(
-                    part for part in (p.get("first_name"), p.get("last_name")) if part
-                )
-                profiles_map[int(pid)] = full_name or f"id{pid}"
-
-        for g in resp.get("groups") or []:
-            gid = g.get("id")
-            if gid is not None and int(gid) not in groups_map:
-                groups_map[int(gid)] = g.get("name") or f"club{gid}"
-
-    def _fetch_remaining_thread_items(
-        self,
-        owner_id: int,
-        post_id: int,
-        top_comment_id: int,
-        initial_items: list[dict],
-        reported_thread_count: int,
-        profiles_map: dict[int, str],
-        groups_map: dict[int, str],
-    ) -> list[dict]:
-        """Bir yorumun satır içi gelen alt yorumlarından fazlasını sayfalı çeker."""
-        thread_items = list(initial_items)
-        if reported_thread_count <= len(thread_items):
-            return thread_items
-
-        seen_ids = {
-            int(item["id"])
-            for item in thread_items
-            if isinstance(item, dict) and item.get("id") is not None
-        }
-        extra_offset = len(thread_items)
-
-        while extra_offset < reported_thread_count:
-            thread_resp = self._call(
-                "wall.getComments",
-                {
-                    "owner_id": owner_id,
-                    "post_id": post_id,
-                    "comment_id": top_comment_id,
-                    "offset": extra_offset,
-                    "count": 100,
-                    "extended": 1,
-                },
-            )
-            if not isinstance(thread_resp, dict):
-                break
-
-            self._merge_comment_entities(thread_resp, profiles_map, groups_map)
-
-            extra_batch = thread_resp.get("items") or []
-            if not extra_batch:
-                break
-
-            for item in extra_batch:
-                iid = item.get("id") if isinstance(item, dict) else None
-                if iid is not None and int(iid) not in seen_ids:
-                    seen_ids.add(int(iid))
-                    thread_items.append(item)
-
-            if len(extra_batch) < 100:
-                break
-            extra_offset += len(extra_batch)
-
-        return thread_items
-
-    def fetch_post_comments(
+    def fetch_comments(
         self,
         owner_id: int,
         post_id: int,
@@ -347,3 +250,78 @@ class VkClient:
             "comments": comments_tree,
             "flat_comments": flat_comments,
         }
+    
+    @staticmethod
+    def _merge_comment_entities(
+        resp: dict,
+        profiles_map: dict[int, str],
+        groups_map: dict[int, str],
+    ) -> None:
+        """Yanıttaki profil ve topluluk isimlerini mevcut haritalara işler."""
+        for p in resp.get("profiles") or []:
+            pid = p.get("id")
+            if pid is not None and int(pid) not in profiles_map:
+                full_name = " ".join(
+                    part for part in (p.get("first_name"), p.get("last_name")) if part
+                )
+                profiles_map[int(pid)] = full_name or f"id{pid}"
+
+        for g in resp.get("groups") or []:
+            gid = g.get("id")
+            if gid is not None and int(gid) not in groups_map:
+                groups_map[int(gid)] = g.get("name") or f"club{gid}"
+
+    def _fetch_remaining_thread_items(
+        self,
+        owner_id: int,
+        post_id: int,
+        top_comment_id: int,
+        initial_items: list[dict],
+        reported_thread_count: int,
+        profiles_map: dict[int, str],
+        groups_map: dict[int, str],
+    ) -> list[dict]:
+        """Bir yorumun satır içi gelen alt yorumlarından fazlasını sayfalı çeker."""
+        thread_items = list(initial_items)
+        if reported_thread_count <= len(thread_items):
+            return thread_items
+
+        seen_ids = {
+            int(item["id"])
+            for item in thread_items
+            if isinstance(item, dict) and item.get("id") is not None
+        }
+        extra_offset = len(thread_items)
+
+        while extra_offset < reported_thread_count:
+            thread_resp = self._call(
+                "wall.getComments",
+                {
+                    "owner_id": owner_id,
+                    "post_id": post_id,
+                    "comment_id": top_comment_id,
+                    "offset": extra_offset,
+                    "count": 100,
+                    "extended": 1,
+                },
+            )
+            if not isinstance(thread_resp, dict):
+                break
+
+            self._merge_comment_entities(thread_resp, profiles_map, groups_map)
+
+            extra_batch = thread_resp.get("items") or []
+            if not extra_batch:
+                break
+
+            for item in extra_batch:
+                iid = item.get("id") if isinstance(item, dict) else None
+                if iid is not None and int(iid) not in seen_ids:
+                    seen_ids.add(int(iid))
+                    thread_items.append(item)
+
+            if len(extra_batch) < 100:
+                break
+            extra_offset += len(extra_batch)
+
+        return thread_items

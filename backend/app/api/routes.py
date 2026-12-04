@@ -25,10 +25,13 @@ from app.services.collector import (
     list_scrape_runs as get_scrape_runs,
     request_stop_collection,
     run_collection_bg,
-    sync_post_comments,
-    sync_user_followers,
+    sync_comments,
     sync_user_profile,
 )
+import json
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from app.db.session import SessionLocal, get_db
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
 
@@ -86,7 +89,7 @@ def delete_source(source_id: int, db: Session = Depends(get_db)):
 
 # Kaynağı takip edenler listelenir
 @router.get("/sources/{source_id}/followers")
-def list_source_followers(
+def list_users_followers(
     source_id: int,
     q: str | None = Query(default=None),
     only_unfollowed: bool = Query(default=False),
@@ -94,7 +97,7 @@ def list_source_followers(
     page_size: int = Query(default=25, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
-    return sources_service.list_source_followers(
+    return sources_service.list_users_followers(
         db,
         source_id,
         q=q,
@@ -115,17 +118,37 @@ def sync_source_profile(source_id: int, db: Session = Depends(get_db)):
     except VkScraperError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-# Kullanıcı kaynağının takipçilerini senkronize eder
-@router.post("/sources/{source_id}/sync-followers")
-def sync_source_followers(source_id: int, db: Session = Depends(get_db)):
-    try:
-        source = sources_service.get_source(db, source_id)
-        return sync_user_followers(db, source)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except VkScraperError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+# Yeni kaynak aşamalı (NDJSON) oluşturulur — kart anında, profil ve takipçisiz extras kademeli gelir
+@router.post("/sources/stream")
+def create_source_stream(payload: SourceCreate):
+    def event_stream():
+        db = SessionLocal()
+        try:
+            for event in sources_service.stream_create_source(
+                db,
+                input_ref=payload.input_ref,
+                source_type=payload.source_type,
+            ):
+                stage = event.get("stage")
+                data = event.get("data")
+                serialized = (
+                    SourceOut.model_validate(data).model_dump(mode="json")
+                    if stage in ("card", "profile", "extras") and data is not None
+                    else data
+                )
+                yield json.dumps({"stage": stage, "data": serialized}, ensure_ascii=False) + "\n"
+        except ValueError as exc:
+            yield json.dumps({"stage": "error", "status_code": 400, "detail": str(exc)}, ensure_ascii=False) + "\n"
+        except VkNotFoundError as exc:
+            yield json.dumps({"stage": "error", "status_code": 404, "detail": str(exc)}, ensure_ascii=False) + "\n"
+        except sources_service.DuplicateSourceError as exc:
+            yield json.dumps({"stage": "error", "status_code": 409, "detail": str(exc)}, ensure_ascii=False) + "\n"
+        except VkScraperError as exc:
+            yield json.dumps({"stage": "error", "status_code": 502, "detail": str(exc)}, ensure_ascii=False) + "\n"
+        finally:
+            db.close()
 
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
 # ---- Toplama İşlemi ----
 
 # Geçmiş tarama kayıtları listelenir
@@ -200,12 +223,11 @@ def get_post_comments(
     db: Session = Depends(get_db),
 ):
     try:
-        data = sync_post_comments(db, post_id, page=page, page_size=page_size)
+        data = sync_comments(db, post_id, page=page, page_size=page_size)
     except (LookupError, VkNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except VkScraperError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-
     return PaginatedCommentsOut(**data)
 
 # Gönderi metni çevrilir

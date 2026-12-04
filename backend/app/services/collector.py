@@ -10,7 +10,7 @@ from app.db.session import SessionLocal
 from app.exceptions.exceptions import VkScraperError
 from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
 from app.scraper.vk_client import VkClient
-
+from app.scraper.s_user_profile import fetch_user_followers_pageinated
 # Aktif tarama oturumunu thread-safe şekilde takip eden global durum
 _active_run_id: int | None = None
 _active_stop_event: threading.Event | None = None
@@ -135,7 +135,6 @@ def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[i
 
     return added, updated
 
-
 def upsert_comments(
     db: Session, post_id: int, comments_data: list[dict]
 ) -> tuple[int, int]:
@@ -187,8 +186,105 @@ def upsert_comments(
 
     return added, updated
 
+def upsert_user_followers(
+    db: Session,
+    source_id: int,
+    followers_data: list[dict],
+    total_reported: int | None = None,
+    fetched_in_run: int | None = None,
+) -> dict:
+    """Takipçileri (source_id, vk_user_id) üzerinden ekler/günceller ve düşenleri unfollowed_at ile işaretler."""
+    now = utcnow()
+    fetched_map: dict[int, dict] = {}
 
-def sync_post_comments(
+    for item in followers_data or []:
+        raw_id = item.get("vk_user_id") if item.get("vk_user_id") is not None else item.get("id")
+        if raw_id is None:
+            continue
+        vk_uid = int(raw_id)
+        screen_name = item.get("screen_name")
+        full_name = (
+            item.get("full_name")
+            or item.get("name")
+            or f"id{vk_uid}"
+        )
+        photo_url = item.get("photo_url") if item.get("photo_url") is not None else item.get("photo")
+        profile_url = (
+            item.get("profile_url")
+            or item.get("url")
+            or f"https://vk.ru/{screen_name or f'id{vk_uid}'}"
+        )
+        fetched_map[vk_uid] = {
+            "vk_user_id": vk_uid,
+            "full_name": full_name,
+            "screen_name": screen_name,
+            "photo_url": photo_url,
+            "profile_url": profile_url,
+        }
+
+    existing_rows = (
+        db.query(UserFollower)
+        .filter(UserFollower.source_id == source_id)
+        .all()
+    )
+    existing_by_vk_id = {r.vk_user_id: r for r in existing_rows}
+
+    for vk_uid, data in fetched_map.items():
+        existing = existing_by_vk_id.get(vk_uid)
+        if existing:
+            existing.full_name = data["full_name"]
+            existing.screen_name = data["screen_name"]
+            existing.photo_url = data["photo_url"]
+            existing.profile_url = data["profile_url"]
+            existing.last_seen_at = now
+            if not existing.is_following:
+                existing.is_following = True
+                existing.unfollowed_at = None
+        else:
+            db.add(
+                UserFollower(
+                    source_id=source_id,
+                    vk_user_id=vk_uid,
+                    full_name=data["full_name"],
+                    screen_name=data["screen_name"],
+                    photo_url=data["photo_url"],
+                    profile_url=data["profile_url"],
+                    is_following=True,
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    unfollowed_at=None,
+                )
+            )
+
+    if fetched_map:
+        for existing in existing_rows:
+            if existing.vk_user_id not in fetched_map and existing.is_following:
+                existing.is_following = False
+                existing.unfollowed_at = now
+
+    db.flush()
+    all_stored = db.query(UserFollower).filter(UserFollower.source_id == source_id).all()
+    sample_list = [
+        {
+            "id": r.vk_user_id,
+            "name": r.full_name,
+            "photo": r.photo_url,
+            "url": r.profile_url,
+            "is_following": r.is_following,
+            "unfollowed_at": r.unfollowed_at.isoformat() if r.unfollowed_at else None,
+        }
+        for r in all_stored[:50]
+    ]
+
+    return {
+        "accessible": True,
+        "total": total_reported if total_reported is not None else len(all_stored),
+        "stored_total": len(all_stored),
+        "fetched_in_run": fetched_in_run if fetched_in_run is not None else len(fetched_map),
+        "sample": sample_list,
+    }
+
+def sync_comments(
     db: Session,
     post_id: int,
     page: int = 1,
@@ -206,7 +302,7 @@ def sync_post_comments(
 
     offset = (page - 1) * page_size
     client = VkClient(request_delay=0.0, max_retries=2)
-    fetched = client.fetch_post_comments(
+    fetched = client.fetch_comments(
         owner_id=post.source.vk_owner_id,
         post_id=post.vk_post_id,
         offset=offset,
@@ -232,147 +328,77 @@ def sync_post_comments(
         "items": fetched["comments"],
     }
 
-
-def sync_user_followers(
-    db: Session,
-    source: Source,
-    vk_client: VkClient | None = None,
-    max_pages: int = 10,
-    page_size: int = 200,
-    stop_event: threading.Event | None = None,
-) -> dict:
-    """Takipçileri sayfalı çeker, DB'ye yazar ve listeden düşenleri unfollowed_at ile işaretler."""
-    client = vk_client or VkClient()
-    now = utcnow()
-    fetched_map: dict[int, dict] = {}
-    total_reported: int | None = None
-    offset = 0
-
-    for _ in range(max_pages):
-        if stop_event is not None and stop_event.is_set():
-            break
-
-        total_reported, batch = client.fetch_all_followers_page(
-            source.vk_owner_id, offset=offset, count=page_size
-        )
-        if not batch:
-            break
-        for row in batch:
-            fetched_map[row["vk_user_id"]] = row
-        if len(batch) < page_size:
-            break
-        offset += len(batch)
-
-    existing_rows = (
-        db.query(UserFollower)
-        .filter(UserFollower.source_id == source.id)
-        .all()
-    )
-    existing_by_vk_id = {r.vk_user_id: r for r in existing_rows}
-
-    for vk_uid, data in fetched_map.items():
-        existing = existing_by_vk_id.get(vk_uid)
-        if existing:
-            existing.full_name = data["full_name"]
-            existing.screen_name = data["screen_name"]
-            existing.photo_url = data["photo_url"]
-            existing.profile_url = data["profile_url"]
-            existing.last_seen_at = now
-            if not existing.is_following:
-                existing.is_following = True
-                existing.unfollowed_at = None
-        else:
-            db.add(
-                UserFollower(
-                    source_id=source.id,
-                    vk_user_id=vk_uid,
-                    full_name=data["full_name"],
-                    screen_name=data["screen_name"],
-                    photo_url=data["photo_url"],
-                    profile_url=data["profile_url"],
-                    is_following=True,
-                    first_seen_at=now,
-                    last_seen_at=now,
-                    unfollowed_at=None,
-                )
-            )
-
-    if fetched_map:
-        for existing in existing_rows:
-            if existing.vk_user_id not in fetched_map and existing.is_following:
-                existing.is_following = False
-                existing.unfollowed_at = now
-
-    db.commit()
-    all_stored = db.query(UserFollower).filter(UserFollower.source_id == source.id).all()
-    sample_list = [
-        {
-            "id": r.vk_user_id,
-            "name": r.full_name,
-            "photo": r.photo_url,
-            "url": r.profile_url,
-            "is_following": r.is_following,
-            "unfollowed_at": r.unfollowed_at.isoformat() if r.unfollowed_at else None,
-        }
-        for r in all_stored[:50]
-    ]
-
-    return {
-        "accessible": True,
-        "total": total_reported if total_reported is not None else len(all_stored),
-        "stored_total": len(all_stored),
-        "fetched_in_run": len(fetched_map),
-        "sample": sample_list,
-    }
-
-
 def sync_user_profile(
     db: Session,
     source_id: int,
     vk_client: VkClient | None = None,
+    max_pages: int = 10,
+    page_size: int = 200,
+    stop_event: threading.Event | None = None,
 ) -> Source:
-    """Kullanıcı kaynağının profilini ve ekstra alanlarını (takipçi hariç) günceller."""
+    """Kullanıcı profilini, ekstra alanlarını ve takipçilerini tek seferde günceller."""
     source = db.query(Source).filter(Source.id == source_id).first()
     if not source:
         raise LookupError("Kaynak bulunamadı.")
     if source.source_type != "user":
-        raise ValueError("Profil senkronizasyonu yalnızca kullanıcı kaynakları içindir.")
+        raise ValueError("Profil ve takipçi senkronizasyonu yalnızca kullanıcı kaynakları içindir.")
 
     client = vk_client or VkClient()
+    active_event = stop_event or threading.Event()
     source_owner_id = source.vk_owner_id
 
+    # 1. Profil ve ekstra verileri çek
     fresh = client.resolve_user(str(source_owner_id))
-    extras = client.fetch_user_extras(source_owner_id)
-
-    try:
-        extras["subscriptions"] = client.fetch_user_subscriptions_groups(source_owner_id)
-    except VkScraperError as exc:
-        extras["subscriptions"] = {
-            "accessible": False,
-            "groups_total": None,
-            "groups_items": [],
-            "groups_sample": [],
-            "error": str(exc),
-        }
 
     if not _source_exists(db, source_id):
         db.rollback()
         raise LookupError("Kaynak işlem sırasında silindi.")
 
-    existing_profile = dict(source.profile_data or {})
-    merged_profile = dict(fresh["profile_data"] or {})
-    if "followers" in existing_profile:
-        extras["followers"] = existing_profile["followers"]
+    # 2. Takipçileri sayfalı topla ve upsert_user_followers ile DB'ye yaz
+    all_followers: list[dict] = []
+    total_reported: int | None = None
+    offset = 0
+
+    for _ in range(max_pages):
+        if active_event.is_set():
+            break
+
+        f_total, batch = fetch_user_followers_pageinated(
+            client, source_owner_id, offset=offset, count=page_size
+        )
+        if total_reported is None and f_total is not None:
+            total_reported = f_total
+        if not batch:
+            break
+
+        all_followers.extend(batch)
+
+        if len(batch) < page_size:
+            break
+        offset += len(batch)
+
+    followers_summary = upsert_user_followers(
+        db,
+        source.id,
+        all_followers,
+        total_reported=total_reported,
+        fetched_in_run=len(all_followers),
+    )
+
+    # 3. Profile verisi ve extras.followers özetini birleştirip kaydet
+    merged_profile = dict(fresh.get("profile_data") or {})
+    extras = dict(merged_profile.get("extras") or {})
+    extras["followers"] = followers_summary
     merged_profile["extras"] = extras
 
     source.title = fresh["title"]
     source.screen_name = fresh["screen_name"]
     source.is_closed = fresh["is_closed"]
     source.profile_data = merged_profile
+
     db.commit()
     db.refresh(source)
     return source
-
 # =============================================================================
 # 3. Ana Tarama Orkestrasyonu (Orchestration)
 # =============================================================================
@@ -385,7 +411,7 @@ def _collect_and_save_user_posts(
     post_limit: int,
 ) -> tuple[int, int]:
     """Kullanıcı kaynağının duvar gönderilerini çeker ve veritabanına ekler/günceller."""
-    posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
+    posts_data = vk_client.fetch_posts(source_owner_id, limit=post_limit)
     return upsert_posts(db, source_id, posts_data)
 
 
@@ -397,7 +423,7 @@ def _collect_and_save_community_posts(
     post_limit: int,
 ) -> tuple[int, int]:
     """Topluluk kaynağının duvar gönderilerini çeker ve veritabanına ekler/günceller."""
-    posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
+    posts_data = vk_client.fetch_posts(source_owner_id, limit=post_limit)
     return upsert_posts(db, source_id, posts_data)
 
 
