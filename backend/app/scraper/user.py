@@ -64,6 +64,7 @@ def _fetch_user_media_and_subscriptions(client, user_id: int) -> dict:
     extras["subscriptions"] = fetch_user_subscriptions(client, user_id)
     return extras
 
+
 def iter_resolve_user(client, raw_input: str):
     """
     Kullanıcı verisini aşamalı yield eder:
