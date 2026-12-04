@@ -1,13 +1,15 @@
 # app/services/collector.py
 from datetime import datetime, timezone
 import threading
-from app.db.session import SessionLocal
+
+from sqlalchemy import desc
+from sqlalchemy.orm import Session, joinedload
+
 from app.core.config import settings
+from app.db.session import SessionLocal
+from app.exceptions.exceptions import VkScraperError
 from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
 from app.scraper.vk_client import VkClient
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import desc
-from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
 
 # Aktif tarama oturumunu thread-safe şekilde takip eden global durum
 _active_run_id: int | None = None
@@ -15,12 +17,20 @@ _active_stop_event: threading.Event | None = None
 _state_lock = threading.Lock()
 _bg_stop_event = threading.Event()
 
+
 # =============================================================================
 # 1. Yardımcılar ve Durdurma Sinyali (State & Stop Control)
 # =============================================================================
 
 def utcnow() -> datetime:
+    """UTC zaman damgası üretir."""
     return datetime.now(timezone.utc)
+
+
+def _source_exists(db: Session, source_id: int) -> bool:
+    """Kaynağın veritabanında hâlâ mevcut olup olmadığını kontrol eder."""
+    return db.query(Source.id).filter(Source.id == source_id).first() is not None
+
 
 def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
     """Son tarama geçmişini en yeniden eskiye doğru döner."""
@@ -31,17 +41,22 @@ def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
         .all()
     )
 
+
 def is_collection_running(db: Session) -> bool:
     """Veritabanında şu an 'running' durumunda bir tarama olup olmadığını döner."""
     return db.query(ScrapeRun.id).filter(ScrapeRun.status == "running").first() is not None
 
+
 def is_stop_requested(stop_event: threading.Event | None = None) -> bool:
+    """İlgili event veya aktif global durdurma sinyali set edilmiş mi kontrol eder."""
     if stop_event is not None and stop_event.is_set():
         return True
     with _state_lock:
         return bool(_active_stop_event is not None and _active_stop_event.is_set())
 
+
 def request_stop_collection(db: Session) -> dict:
+    """Çalışan taramaya durdurma sinyali gönderir veya asılı kaydı kapatır."""
     with _state_lock:
         ev = _active_stop_event
         run_id = _active_run_id
@@ -70,8 +85,9 @@ def request_stop_collection(db: Session) -> dict:
 
     return {"stopped": False, "run_id": None, "message": "Durdurulacak aktif toplama işlemi bulunamadı."}
 
+
 # =============================================================================
-# 2. Veritabanı Kayıt ve Senkronizasyon (Persistence / Upsert)
+# 2. Veritabanı Kayıt ve Senkronizasyon (Upsert & Sync)
 # =============================================================================
 
 def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[int, int]:
@@ -171,7 +187,8 @@ def upsert_comments(
 
     return added, updated
 
-def fetch_and_sync_post_comments(
+
+def sync_post_comments(
     db: Session,
     post_id: int,
     page: int = 1,
@@ -215,15 +232,17 @@ def fetch_and_sync_post_comments(
         "items": fetched["comments"],
     }
 
+
 def sync_user_followers(
     db: Session,
     source: Source,
-    vk_client: VkClient,
+    vk_client: VkClient | None = None,
     max_pages: int = 10,
     page_size: int = 200,
     stop_event: threading.Event | None = None,
 ) -> dict:
     """Takipçileri sayfalı çeker, DB'ye yazar ve listeden düşenleri unfollowed_at ile işaretler."""
+    client = vk_client or VkClient()
     now = utcnow()
     fetched_map: dict[int, dict] = {}
     total_reported: int | None = None
@@ -233,7 +252,7 @@ def sync_user_followers(
         if stop_event is not None and stop_event.is_set():
             break
 
-        total_reported, batch = vk_client.fetch_all_followers_page(
+        total_reported, batch = client.fetch_all_followers_page(
             source.vk_owner_id, offset=offset, count=page_size
         )
         if not batch:
@@ -284,7 +303,7 @@ def sync_user_followers(
                 existing.is_following = False
                 existing.unfollowed_at = now
 
-    db.flush()
+    db.commit()
     all_stored = db.query(UserFollower).filter(UserFollower.source_id == source.id).all()
     sample_list = [
         {
@@ -306,60 +325,80 @@ def sync_user_followers(
         "sample": sample_list,
     }
 
-# =============================================================================
-# 3. Ana Tarama Orkestrasyonu (Orchestration)
-# =============================================================================
 
-def _source_exists(db: Session, source_id: int) -> bool:
-    """Kaynağın veritabanında hâlâ durup durmadığını kontrol eder."""
-    return db.query(Source.id).filter(Source.id == source_id).first() is not None
-
-def _sync_user_source(
+def sync_user_profile(
     db: Session,
-    source: Source,
     source_id: int,
-    source_owner_id: int,
-    vk_client: VkClient,
-    active_event: threading.Event,
-) -> bool:
-    """Kullanıcı kaynağını günceller; tarama durdurulursa veya kaynak kapalıysa True döner."""
-    fresh = vk_client.resolve_user(str(source_owner_id))
-    if active_event.is_set():
-        return True
+    vk_client: VkClient | None = None,
+) -> Source:
+    """Kullanıcı kaynağının profilini ve ekstra alanlarını (takipçi hariç) günceller."""
+    source = db.query(Source).filter(Source.id == source_id).first()
+    if not source:
+        raise LookupError("Kaynak bulunamadı.")
+    if source.source_type != "user":
+        raise ValueError("Profil senkronizasyonu yalnızca kullanıcı kaynakları içindir.")
 
-    extras = vk_client.fetch_user_extras(source_owner_id)
-    if active_event.is_set():
-        return True
+    client = vk_client or VkClient()
+    source_owner_id = source.vk_owner_id
+
+    fresh = client.resolve_user(str(source_owner_id))
+    extras = client.fetch_user_extras(source_owner_id)
 
     try:
-        extras["followers"] = sync_user_followers(
-            db, source, vk_client, stop_event=active_event
-        )
+        extras["subscriptions"] = client.fetch_user_subscriptions_groups(source_owner_id)
     except VkScraperError as exc:
-        extras["followers"] = {
+        extras["subscriptions"] = {
             "accessible": False,
-            "total": None,
-            "sample": [],
+            "groups_total": None,
+            "groups_items": [],
+            "groups_sample": [],
             "error": str(exc),
         }
 
-    if active_event.is_set():
-        return True
-
     if not _source_exists(db, source_id):
         db.rollback()
-        return True
+        raise LookupError("Kaynak işlem sırasında silindi.")
 
-    profile_data = dict(fresh["profile_data"] or {})
-    profile_data["extras"] = extras
+    existing_profile = dict(source.profile_data or {})
+    merged_profile = dict(fresh["profile_data"] or {})
+    if "followers" in existing_profile:
+        extras["followers"] = existing_profile["followers"]
+    merged_profile["extras"] = extras
 
     source.title = fresh["title"]
     source.screen_name = fresh["screen_name"]
     source.is_closed = fresh["is_closed"]
-    source.profile_data = profile_data
+    source.profile_data = merged_profile
     db.commit()
+    db.refresh(source)
+    return source
 
-    return bool(source.is_closed)
+# =============================================================================
+# 3. Ana Tarama Orkestrasyonu (Orchestration)
+# =============================================================================
+
+def _collect_and_save_user_posts(
+    db: Session,
+    vk_client: VkClient,
+    source_id: int,
+    source_owner_id: int,
+    post_limit: int,
+) -> tuple[int, int]:
+    """Kullanıcı kaynağının duvar gönderilerini çeker ve veritabanına ekler/günceller."""
+    posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
+    return upsert_posts(db, source_id, posts_data)
+
+
+def _collect_and_save_community_posts(
+    db: Session,
+    vk_client: VkClient,
+    source_id: int,
+    source_owner_id: int,
+    post_limit: int,
+) -> tuple[int, int]:
+    """Topluluk kaynağının duvar gönderilerini çeker ve veritabanına ekler/günceller."""
+    posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
+    return upsert_posts(db, source_id, posts_data)
 
 
 def run_collection(
@@ -369,7 +408,7 @@ def run_collection(
     client: VkClient | None = None,
     stop_event: threading.Event | None = None,
 ) -> ScrapeRun:
-    """Aktif kaynakları tarar ve özeti scrape_runs tablosuna yazar."""
+    """Aktif kaynakların gönderilerini tarar ve özeti scrape_runs tablosuna yazar."""
     global _active_run_id, _active_stop_event
 
     # Tarama ayarlarını ve bağımlılıkları hazırla
@@ -415,25 +454,34 @@ def run_collection(
                 continue
 
             try:
-                # Kullanıcı profillerinde önce profil/ekstra/takipçi senkronizasyonu yapılır
                 if source.source_type == "user":
-                    skip_posts = _sync_user_source(
-                        db, source, source_id, source_owner_id, vk_client, active_event
-                    )
-                    if active_event.is_set():
-                        was_stopped = True
-                        break
-                    # Kapalı hesaplarda veya senkronizasyon atlandığında duvar gönderilerine geçme
-                    if skip_posts:
+                    # Kapalı kullanıcı hesaplarında duvar gönderisi çekilmez
+                    if bool(getattr(source, "is_closed", False)):
                         continue
-
-                # Kullanıcı senkronizasyonu sırasında kaynak silinmişse tekrar kontrol et
-                if not _source_exists(db, source_id):
+                    added, updated = _collect_and_save_user_posts(
+                        db, vk_client, source_id, source_owner_id, post_limit
+                    )
+                elif source.source_type == "community":
+                    # Kapalı topluluklarda duvar gönderisi çekilmez
+                    if bool(getattr(source, "is_closed", False)):
+                        continue
+                    added, updated = _collect_and_save_community_posts(
+                        db, vk_client, source_id, source_owner_id, post_limit
+                    )
+                else:
                     continue
 
-                # Duvar gönderilerini çekip veritabanına ekle/güncelle
-                posts_data = vk_client.fetch_wall_posts(source_owner_id, limit=post_limit)
-                added, updated = upsert_posts(db, source_id, posts_data)
+                # Kayıt çekimi sırasında durdurma sinyali geldiyse değişiklikleri geri al
+                if active_event.is_set():
+                    was_stopped = True
+                    db.rollback()
+                    break
+
+                # Kayıt çekimi sırasında kaynak silindiyse değişiklikleri geri al
+                if not _source_exists(db, source_id):
+                    db.rollback()
+                    continue
+
                 db.commit()
                 total_added += added
                 total_updated += updated
@@ -469,7 +517,7 @@ def run_collection(
                 _active_run_id = None
                 _active_stop_event = None
 
-                
+
 def run_collection_bg(limit: int | None = None, source_type: str | None = None) -> None:
     """Arka plan görevi için izole DB oturumu açar, taramayı çalıştırır ve oturumu kapatır."""
     _bg_stop_event.clear()

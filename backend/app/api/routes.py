@@ -21,11 +21,13 @@ from app.services import posts as posts_service
 from app.services import sources as sources_service
 from app.services import translator
 from app.services.collector import (
-    fetch_and_sync_post_comments,
     is_collection_running,
     list_scrape_runs as get_scrape_runs,
     request_stop_collection,
     run_collection_bg,
+    sync_post_comments,
+    sync_user_followers,
+    sync_user_profile,
 )
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
@@ -101,6 +103,29 @@ def list_source_followers(
         page_size=page_size,
     )
 
+# Kullanıcı kaynağının profil ve ekstra bilgilerini senkronize eder
+@router.post("/sources/{source_id}/sync-profile", response_model=SourceOut)
+def sync_source_profile(source_id: int, db: Session = Depends(get_db)):
+    try:
+        return sync_user_profile(db, source_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except VkScraperError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+# Kullanıcı kaynağının takipçilerini senkronize eder
+@router.post("/sources/{source_id}/sync-followers")
+def sync_source_followers(source_id: int, db: Session = Depends(get_db)):
+    try:
+        source = sources_service.get_source(db, source_id)
+        return sync_user_followers(db, source)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VkScraperError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
 # ---- Toplama İşlemi ----
 
 # Geçmiş tarama kayıtları listelenir
@@ -175,7 +200,7 @@ def get_post_comments(
     db: Session = Depends(get_db),
 ):
     try:
-        data = fetch_and_sync_post_comments(db, post_id, page=page, page_size=page_size)
+        data = sync_post_comments(db, post_id, page=page, page_size=page_size)
     except (LookupError, VkNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except VkScraperError as exc:

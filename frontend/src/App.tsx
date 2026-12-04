@@ -357,6 +357,8 @@ export default function App() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
   const [posts, setPosts] = useState<PaginatedPosts | null>(null);
+  const [syncingProfileId, setSyncingProfileId] = useState<number | null>(null);
+  const [syncingFollowersId, setSyncingFollowersId] = useState<number | null>(null);
   const [selectedPost, setSelectedPost] = useState<PostDetail | null>(null);
   const [engagement, setEngagement] = useState<PostEngagementData | null>(null);
   const [loadingEngagement, setLoadingEngagement] = useState(false);
@@ -395,6 +397,49 @@ export default function App() {
     setBanner(err instanceof Error ? err.message : "Toplama başlatılamadı.");
   }
   };
+
+  const handleSyncProfile = async (s: Source) => {
+    setBanner(null);
+    setSyncingProfileId(s.id);
+    try {
+      const updated = await api.syncSourceProfile(s.id);
+      setSources((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setSelectedUser((prev) => (prev && prev.id === updated.id ? updated : prev));
+      setBanner(`"${updated.title}" profili güncellendi.`);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : "Profil güncellenemedi.");
+    } finally {
+      setSyncingProfileId(null);
+    }
+  };
+
+  const handleSyncFollowers = async (s: Source) => {
+    setBanner(null);
+    setSyncingFollowersId(s.id);
+    try {
+      const res = await api.syncSourceFollowers(s.id);
+      setBanner(
+        `"${s.title}" takipçileri güncellendi (${res.fetched_in_run} çekildi, toplam ${res.stored_total} kayıt).`
+      );
+      if (selectedUser?.id === s.id) {
+        setFollowerPage(1);
+        const followersRes = await api.getSourceFollowers(s.id, {
+          q: followerSearch,
+          only_unfollowed: onlyUnfollowed,
+          page: 1,
+          page_size: 25,
+        });
+        setDbFollowers(followersRes.items ?? []);
+        setDbFollowersTotal(followersRes.total ?? 0);
+        setDbFollowersTotalPages(followersRes.total_pages ?? 1);
+      }
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : "Takipçiler güncellenemedi.");
+    } finally {
+      setSyncingFollowersId(null);
+    }
+  };
+
   // Kaynak ekleme ve canlı topluluk araması
   const [newRef, setNewRef] = useState("");
   const [sourceErr, setSourceErr] = useState<string | null>(null);
@@ -1064,6 +1109,24 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
                             </span>
                           )}
                         </>
+                      )}
+                      {activeTab === "user" && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={syncingProfileId === s.id}
+                        onClick={() => handleSyncProfile(s)}
+                      >
+                        {syncingProfileId === s.id ? "Profil Güncelleniyor..." : "Profili Güncelle"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncingFollowersId === s.id}
+                        onClick={() => handleSyncFollowers(s)}
+                      >
+                        {syncingFollowersId === s.id ? "Takipçiler Güncelleniyor..." : "Takipçileri Güncelle"}
+                      </button>
+                    </>
                       )}
                     </div>
                   </div>

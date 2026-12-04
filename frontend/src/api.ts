@@ -84,6 +84,16 @@ export const api = {
     const qs = source_type ? `?source_type=${source_type}` : "";
     return request<Overview>(`/api/overview${qs}`);
   },
+  syncSourceProfile: (id: number) =>
+    request<Source>(`/api/sources/${id}/sync-profile`, { method: "POST" }),
+  syncSourceFollowers: (id: number) =>
+    request<{
+      accessible: boolean;
+      total: number;
+      stored_total: number;
+      fetched_in_run: number;
+      sample: FollowerEntry[];
+    }>(`/api/sources/${id}/sync-followers`, { method: "POST" }),
   getSources: () => request<Source[]>("/api/sources"),
   createSource: (input_ref: string, source_type: SourceType = "community") =>
     request<Source>("/api/sources", {

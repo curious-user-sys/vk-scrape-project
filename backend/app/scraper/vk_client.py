@@ -1,15 +1,18 @@
 # app/scraper/vk_client.py
 import threading
 import time
+
 from curl_cffi import requests as cffi_requests
+
 from app.core.config import settings
-from app.scraper.parsers import (   
-    parse_comment,
-    parse_community_ref,
-    parse_post,
+from app.exceptions.exceptions import (
+    VkAuthError,
+    VkNotFoundError,
+    VkScraperError,
+    VkTransientError,
 )
-from app.scraper import user_profile
-from app.exceptions.exceptions import VkScraperError, VkAuthError, VkNotFoundError, VkTransientError
+from app.scraper import s_community_profile, s_user_profile
+from app.scraper.parsers import parse_comment, parse_post
 
 VK_API_BASE = "https://web.api.vk.ru"
 VK_LOGIN_BASE = "https://login.vk.ru"
@@ -40,7 +43,6 @@ class VkClient:
         self._token_expires: float = 0.0
 
     def _mint_token(self) -> tuple[str, float]:
-        
         try:
             resp = self._session.post(
                 f"{settings.vk_login_base}/?act=get_anonym_token",
@@ -129,38 +131,42 @@ class VkClient:
 
         raise VkTransientError(f"{method} için maksimum deneme aşıldı.")
 
+
+### ayrı görevler
     def resolve_community(self, raw_input: str) -> dict:
         """Topluluk URL/ID'sini doğrular ve VK meta verilerini döner."""
-        ref = parse_community_ref(raw_input)
-        group_id = ref["id"]
-        if group_id is None:
-            resolved = self._call("utils.resolveScreenName", {"screen_name": ref["screen_name"]})
-            if not isinstance(resolved, dict) or not resolved.get("object_id"):
-                raise VkNotFoundError(f"'{ref['screen_name']}' bulunamadı.")
-            if resolved.get("type") == "user":
-                raise ValueError("Girilen adres bir topluluk değil, kullanıcı profili.")
-            group_id = int(resolved["object_id"])
+        return s_community_profile.resolve_community(self, raw_input)
 
-        data = self._call("groups.getById", {"group_ids": group_id, "fields": "description,members_count,screen_name"})
-        groups = data.get("groups") if isinstance(data, dict) else data
-        if not groups:
-            raise VkNotFoundError(f"Topluluk bulunamadı: {group_id}")
+    def search_communities(self, query: str, count: int = 8) -> list[dict]:
+        """catalog.getSearchGroups ile anonim token üzerinden topluluk arar."""
+        return s_community_profile.search_communities(self, query, count=count)
 
-        g = groups[0]
-        screen_name = g.get("screen_name")
-        return {
-            "vk_owner_id": -int(g["id"]),
-            "screen_name": screen_name,
-            "title": g.get("name") or f"club{g['id']}",
-            "url": f"{VK_SITE}/{screen_name}" if screen_name else f"{VK_SITE}/club{g['id']}",
-        }
-
+### ayrı görevler
     def resolve_user(self, raw_input: str) -> dict:
-        return user_profile.resolve_user(self, raw_input)
+        """Kullanıcı profilini s_community_profile üzerinden çözümler."""
+        return s_user_profile.resolve_user(self, raw_input)
 
     def fetch_user_extras(self, user_id: int) -> dict:
-        return user_profile.fetch_user_extras(self, user_id)
-   
+        """Kullanıcının ekstra verilerini s_user_profile üzerinden çeker."""
+        return s_user_profile.fetch_user_extras(self, user_id)
+    
+    def fetch_user_subscriptions_groups(
+        self, user_id: int, max_items: int = 200, page_size: int = 100
+    ) -> dict:
+        """Açık bir kullanıcının üye/abone olduğu toplulukları sayfalı çeker."""
+        return s_user_profile.fetch_user_subscriptions_groups(
+            self, user_id, max_items=max_items, page_size=page_size
+        )
+
+    def fetch_all_followers_page(
+        self, user_id: int, offset: int = 0, count: int = 200
+    ) -> tuple[int | None, list[dict]]:
+        """users.getFollowers çağrısını verilen offset ve count ile yapar."""
+        return s_user_profile.fetch_all_followers_page(
+            self, user_id, offset=offset, count=count
+        )
+
+### ortak görevler
     def fetch_wall_posts(self, vk_owner_id: int, limit: int = 100) -> list[dict]:
         """Sayfalı olarak en fazla `limit` güncel gönderi çeker."""
         collected: list[dict] = []
@@ -182,154 +188,6 @@ class VkClient:
                 break
 
         return collected
-
-    def fetch_user_subscriptions_groups(
-        self, user_id: int, max_items: int = 200, page_size: int = 100
-    ) -> dict:
-        """Açık bir kullanıcının üye/abone olduğu toplulukları sayfalı çeker."""
-        groups_list: list[dict] = []
-        total: int | None = None
-        offset = 0
-
-        try:
-            while len(groups_list) < max_items:
-                take = min(page_size, max_items - len(groups_list))
-                resp = self._call(
-                    "groups.get",
-                    {
-                        "user_id": int(user_id),
-                        "extended": 1,
-                        "fields": "members_count,activity,screen_name",
-                        "offset": offset,
-                        "count": take,
-                    },
-                )
-                if not isinstance(resp, dict):
-                    break
-
-                if total is None and resp.get("count") is not None:
-                    total = int(resp["count"])
-
-                items = resp.get("items") or []
-                if not items:
-                    break
-
-                for g in items:
-                    if not isinstance(g, dict) or g.get("id") is None:
-                        continue
-                    gid = int(g["id"])
-                    screen_name = g.get("screen_name")
-                    groups_list.append(
-                        {
-                            "id": gid,
-                            "name": g.get("name") or f"club{gid}",
-                            "screen_name": screen_name,
-                            "url": f"{VK_SITE}/{screen_name}" if screen_name else f"{VK_SITE}/club{gid}",
-                            "members_count": g.get("members_count"),
-                            "activity": g.get("activity"),
-                        }
-                    )
-
-                if len(items) < take or (total is not None and len(groups_list) >= total):
-                    break
-                offset += len(items)
-
-            return {
-                "accessible": True,
-                "groups_total": total if total is not None else len(groups_list),
-                "groups_items": groups_list,
-                "groups_sample": groups_list[:20],
-                "users_total": 0,
-                "users_items": [],
-                "users_sample": [],
-                "error": None,
-            }
-        except VkScraperError as exc:
-            return {
-                "accessible": False,
-                "groups_total": None,
-                "groups_items": [],
-                "groups_sample": [],
-                "users_total": None,
-                "users_items": [],
-                "users_sample": [],
-                "error": str(exc),
-            }
-
-    def search_communities(self, query: str, count: int = 8) -> list[dict]:
-        """catalog.getSearchGroups ile anonim token üzerinden topluluk arar."""
-        resp = self._call(
-            "catalog.getSearchGroups",
-            {"q": query, "count": count, "need_blocks": 1},
-        )
-        groups = resp.get("groups") if isinstance(resp, dict) else []
-        results = []
-        for g in (groups or [])[:count]:
-            gid = g.get("id")
-            if not gid:
-                continue
-            screen_name = g.get("screen_name")
-            results.append(
-                {
-                    "id": int(gid),
-                    "name": g.get("name") or f"club{gid}",
-                    "screen_name": screen_name,
-                    "url": f"{VK_SITE}/{screen_name}" if screen_name else f"{VK_SITE}/club{gid}",
-                    "photo": g.get("photo_100") or g.get("photo_50"),
-                    "members_count": g.get("members_count"),
-                    "activity": g.get("activity"),
-                    "is_verified": bool(g.get("verified")),
-                }
-            )
-        return results
-
-    def fetch_all_followers_page(
-        self, user_id: int, offset: int = 0, count: int = 200
-    ) -> tuple[int | None, list[dict]]:
-        """users.getFollowers çağrısını verilen offset ve count ile yapar."""
-        resp = self._call(
-            "users.getFollowers",
-            {
-                "user_id": user_id,
-                "offset": offset,
-                "count": count,
-                "fields": "photo_50,screen_name",
-            },
-        )
-        total = resp.get("count") if isinstance(resp, dict) else None
-        raw_items = (resp.get("items") or []) if isinstance(resp, dict) else []
-        parsed: list[dict] = []
-
-        for item in raw_items:
-            if isinstance(item, dict):
-                uid = item.get("id")
-                if uid is None:
-                    continue
-                uid_int = int(uid)
-                screen = item.get("screen_name")
-                full_name = f"{item.get('first_name', '')} {item.get('last_name', '')}".strip()
-                parsed.append(
-                    {
-                        "vk_user_id": uid_int,
-                        "full_name": full_name or f"id{uid_int}",
-                        "screen_name": screen,
-                        "photo_url": item.get("photo_50"),
-                        "profile_url": f"{VK_SITE}/{screen or f'id{uid_int}'}",
-                    }
-                )
-            elif isinstance(item, (int, str)) and str(item).isdigit():
-                uid_int = int(item)
-                parsed.append(
-                    {
-                        "vk_user_id": uid_int,
-                        "full_name": f"id{uid_int}",
-                        "screen_name": None,
-                        "photo_url": None,
-                        "profile_url": f"{VK_SITE}/id{uid_int}",
-                    }
-                )
-
-        return total, parsed
 
 
     @staticmethod
@@ -425,7 +283,7 @@ class VkClient:
                 "count": count,
                 "thread_items_count": thread_items_count,
                 "extended": 1,
-                "need_likes": 1
+                "need_likes": 1,
             },
         )
 

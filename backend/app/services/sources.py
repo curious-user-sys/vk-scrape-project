@@ -1,11 +1,18 @@
 # app/services/sources.py
+from sqlalchemy import desc
 from sqlalchemy.orm import Session
+
+from app.exceptions.exceptions import DuplicateSourceError
 from app.models.vk import Source, UserFollower
 from app.scraper.vk_client import VkClient
-from app.models.vk import UserFollower
-from sqlalchemy import desc
-from app.exceptions.exceptions import DuplicateSourceError
 
+
+def get_source(db: Session, source_id: int) -> Source:
+    """ID'ye göre kaynağı döner; bulunamazsa LookupError fırlatır."""
+    source = db.query(Source).filter(Source.id == source_id).first()
+    if not source:
+        raise LookupError("Kaynak bulunamadı.")
+    return source
 
 def list_source_followers(
     db: Session,
@@ -105,3 +112,4 @@ def delete_source(db: Session, source_id: int) -> None:
 def list_sources(db: Session) -> list[Source]:
     """Tüm kaynakları en yeni eklenenden eskiye doğru döner."""
     return db.query(Source).order_by(desc(Source.created_at)).all()
+
