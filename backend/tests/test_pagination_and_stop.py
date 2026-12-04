@@ -1,15 +1,17 @@
+
 from datetime import datetime, timezone
 import threading
 
 from app.models.vk import Comment, Post, Source
 from app.services.collector import run_collection
 
+
 def test_comments_endpoint_server_side_pagination(client, db, monkeypatch):
     src = Source(
         input_ref="club_pag",
         vk_owner_id=-555,
         title="Sayfalama Test Grubu",
-        url="https://vk.com/club_pag",
+        url="https://vk.ru/club_pag",
         source_type="community",
         is_active=True,
     )
@@ -20,7 +22,7 @@ def test_comments_endpoint_server_side_pagination(client, db, monkeypatch):
     post = Post(
         source_id=src.id,
         vk_post_id=77,
-        url="https://vk.com/wall-555_77",
+        url="https://vk.ru/wall-555_77",
         text="Yorum sayfalamalı gönderi",
         published_at=datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc),
         comments_count=5,
@@ -33,7 +35,7 @@ def test_comments_endpoint_server_side_pagination(client, db, monkeypatch):
         def __init__(self, request_delay=0.0, max_retries=2):
             pass
 
-        def fetch_post_comments(self, owner_id, post_id, offset=0, count=10, thread_items_count=10):
+        def fetch_comments(self, owner_id, post_id, offset=0, count=10, thread_items_count=10):
             all_flat = [
                 {
                     "vk_comment_id": 800 + i,
@@ -92,14 +94,15 @@ def test_comments_endpoint_server_side_pagination(client, db, monkeypatch):
     assert body2["items"][0]["vk_comment_id"] != body1["items"][0]["vk_comment_id"]
     assert db.query(Comment).count() == 4
 
+
 def test_run_collection_respects_stop_event(db):
     s1 = Source(
         input_ref="club_s1", vk_owner_id=-201, title="Kaynak 1",
-        url="https://vk.com/club_s1", source_type="community", is_active=True,
+        url="https://vk.ru/club_s1", source_type="community", is_active=True,
     )
     s2 = Source(
         input_ref="club_s2", vk_owner_id=-202, title="Kaynak 2",
-        url="https://vk.com/club_s2", source_type="community", is_active=True,
+        url="https://vk.ru/club_s2", source_type="community", is_active=True,
     )
     db.add_all([s1, s2])
     db.commit()
@@ -108,14 +111,13 @@ def test_run_collection_respects_stop_event(db):
     visited_owners = []
 
     class StoppingClient:
-        def fetch_wall_posts(self, vk_owner_id, limit=100):
+        def fetch_posts(self, vk_owner_id, limit=100):
             visited_owners.append(vk_owner_id)
-            # İlk kaynaktan sonra durdurma sinyali tetiklensin
             stop_event.set()
             return [
                 {
                     "vk_post_id": 1,
-                    "url": f"https://vk.com/wall{vk_owner_id}_1",
+                    "url": f"https://vk.ru/wall{vk_owner_id}_1",
                     "text": "İlk kaynak gönderisi",
                     "published_at": datetime(2026, 11, 12, tzinfo=timezone.utc),
                     "likes_count": 1,

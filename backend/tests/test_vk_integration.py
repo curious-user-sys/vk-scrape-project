@@ -10,7 +10,7 @@ def test_live_vk_resolve_and_fetch_posts():
     assert info["vk_owner_id"] < 0
     assert info["title"]
 
-    posts = client.fetch_wall_posts(info["vk_owner_id"], limit=3)
+    posts = client.fetch_posts(info["vk_owner_id"], limit=3)
     assert isinstance(posts, list)
     assert len(posts) >= 1
     assert "vk_post_id" in posts[0]

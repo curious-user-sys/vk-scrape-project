@@ -3,6 +3,7 @@ from app.models.vk import Comment, Post, Source, UserFollower
 from app.scraper.vk_client import VkTransientError
 from app.services.collector import (
     run_collection,
+    upsert_user_followers,
     upsert_comments,
     upsert_posts,
 )
@@ -14,7 +15,7 @@ def _make_source(db, owner_id=-1001, title="Test Topluluk", source_type="communi
         vk_owner_id=owner_id,
         screen_name=f"src_{abs(owner_id)}",
         title=title,
-        url=f"https://vk.com/club{abs(owner_id)}",
+        url=f"https://vk.ru/club{abs(owner_id)}",
         is_active=True,
         source_type=source_type,
         is_closed=False,
@@ -32,7 +33,7 @@ def test_upsert_posts_deduplication_and_update(db):
     first_batch = [
         {
             "vk_post_id": 10,
-            "url": "https://vk.com/wall-1001_10",
+            "url": "https://vk.ru/wall-1001_10",
             "text": "İlk metin",
             "published_at": ts,
             "likes_count": 5,
@@ -47,7 +48,6 @@ def test_upsert_posts_deduplication_and_update(db):
     assert (added, updated) == (1, 0)
     assert db.query(Post).count() == 1
 
-    # Aynı (source_id, vk_post_id) tekrar gelirse mükerrer kayıt üretmemeli, güncellemeli
     second_batch = [{**first_batch[0], "text": "Güncel metin", "likes_count": 42}]
     added2, updated2 = upsert_posts(db, src.id, second_batch)
     db.commit()
@@ -64,7 +64,7 @@ def test_upsert_comments_deduplication_and_update(db):
     post = Post(
         source_id=src.id,
         vk_post_id=55,
-        url="https://vk.com/wall-1001_55",
+        url="https://vk.ru/wall-1001_55",
         text="Gönderi",
         published_at=datetime(2026, 11, 2, tzinfo=timezone.utc),
     )
@@ -85,25 +85,30 @@ def test_upsert_comments_deduplication_and_update(db):
     assert db.query(Comment).first().likes_count == 7
 
 
-def test_sync_user_followers_dedup_and_unfollow(db):
+def test_upsert_user_followers_dedup_and_unfollow(db):
     user_src = _make_source(db, owner_id=5001, title="Test Kullanıcı", source_type="user")
 
-    class FakeFollowerClient:
-        def __init__(self, batches):
-            self.batches = batches
+    f1 = {
+        "vk_user_id": 1,
+        "full_name": "Ali",
+        "screen_name": "ali",
+        "photo_url": None,
+        "profile_url": "https://vk.ru/ali",
+    }
+    f2 = {
+        "vk_user_id": 2,
+        "full_name": "Veli",
+        "screen_name": "veli",
+        "photo_url": None,
+        "profile_url": "https://vk.ru/veli",
+    }
 
-        def fetch_all_followers_page(self, user_id, offset=0, count=200):
-            return len(self.batches), self.batches
-
-    f1 = {"vk_user_id": 1, "full_name": "Ali", "screen_name": "ali", "photo_url": None, "profile_url": "https://vk.com/ali"}
-    f2 = {"vk_user_id": 2, "full_name": "Veli", "screen_name": "veli", "photo_url": None, "profile_url": "https://vk.com/veli"}
-
-    sync_user_followers(db, user_src, FakeFollowerClient([f1, f2]))
+    upsert_user_followers(db, user_src.id, [f1, f2], total_reported=2)
     db.commit()
     assert db.query(UserFollower).count() == 2
 
     # 2. turda Veli listeden düştü -> silinmemeli, is_following=False ve unfollowed_at dolmalı
-    sync_user_followers(db, user_src, FakeFollowerClient([f1]))
+    upsert_user_followers(db, user_src.id, [f1], total_reported=1)
     db.commit()
     assert db.query(UserFollower).count() == 2
 
@@ -111,19 +116,18 @@ def test_sync_user_followers_dedup_and_unfollow(db):
     assert veli.is_following is False
     assert veli.unfollowed_at is not None
 
-
 def test_run_collection_preserves_saved_data_on_partial_failure(db):
     s1 = _make_source(db, owner_id=-101, title="Sağlam Kaynak")
     s2 = _make_source(db, owner_id=-102, title="Hatalı Kaynak")
 
     class PartialFailClient:
-        def fetch_wall_posts(self, vk_owner_id, limit=100):
+        def fetch_posts(self, vk_owner_id, limit=100):
             if vk_owner_id == s2.vk_owner_id:
                 raise VkTransientError("VK 429 rate limit")
             return [
                 {
                     "vk_post_id": 1,
-                    "url": f"https://vk.com/wall{vk_owner_id}_1",
+                    "url": f"https://vk.ru/wall{vk_owner_id}_1",
                     "text": "Korunan gönderi",
                     "published_at": datetime(2026, 11, 3, tzinfo=timezone.utc),
                     "likes_count": 3,
@@ -138,5 +142,4 @@ def test_run_collection_preserves_saved_data_on_partial_failure(db):
     assert run.status == "partial"
     assert run.added_count == 1
     assert "Hatalı Kaynak" in (run.error_summary or "")
-    # İlk kaynaktan gelen veri korunmuş olmalı
     assert db.query(Post).filter_by(source_id=s1.id).count() == 1

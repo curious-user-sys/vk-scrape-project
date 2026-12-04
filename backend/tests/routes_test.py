@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from app.models.vk import Post, ScrapeRun, Source, UserFollower
 from app.scraper.vk_client import VkNotFoundError, VkScraperError
-
+import pytest
+from app.scraper.vk_client import VkClient
 
 def test_list_posts_filtering_and_sorting(client, db):
     s_comm = Source(
@@ -110,3 +111,16 @@ def test_trigger_scrape_conflict_when_already_running(client, db):
 
 def test_post_detail_not_found_404(client):
     assert client.get("/api/posts/999999").status_code == 404
+
+@pytest.mark.integration
+def test_live_vk_resolve_and_fetch_posts():
+    client = VkClient(request_delay=0.2, max_retries=2)
+    info = client.resolve_community("https://vk.ru/gazeta")
+
+    assert info["vk_owner_id"] < 0
+    assert info["title"]
+
+    posts = client.fetch_posts(info["vk_owner_id"], limit=3)
+    assert isinstance(posts, list)
+    assert len(posts) >= 1
+    assert "vk_post_id" in posts[0]

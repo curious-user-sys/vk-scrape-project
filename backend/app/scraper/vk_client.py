@@ -14,25 +14,6 @@ from app.exceptions.exceptions import (
 from app.scraper import s_community_profile, s_user_profile
 from app.scraper.parsers import parse_comment, parse_post
 
-VK_API_BASE = "https://web.api.vk.ru"
-VK_LOGIN_BASE = "https://login.vk.ru"
-VK_SITE = "https://vk.ru"
-VK_ANONYMOUS_SCOPES = "audio_anonymous,video_anonymous,photos_anonymous,profile_anonymous"
-VK_API_VERSION = "5.289"
-POSTS_PER_PAGE = 20
-
-_API_HEADERS = {
-    "accept": "application/json, text/plain, */*",
-    "origin": "https://vk.ru",
-    "referer": "https://vk.ru/",
-}
-
-_ERR_TOKEN = {5}
-_ERR_RATE = {6, 9, 29, 14}
-_ERR_TRANSIENT = {1, 10}
-_ERR_NOT_FOUND = {15, 18, 30, 113, 125, 203, 204, 220}
-
-
 class VkClient:
     def __init__(self, request_delay: float | None = None, max_retries: int | None = None):
         self.request_delay = settings.request_delay_seconds if request_delay is None else request_delay
@@ -49,11 +30,11 @@ class VkClient:
                 data={
                     "client_id": settings.vk_app_id,
                     "client_secret": settings.vk_app_secret,
-                    "scopes": VK_ANONYMOUS_SCOPES,
+                    "scopes": settings.vk_api_anonymus_scopes,
                     "version": 1,
                     "app_id": settings.vk_app_id,
                 },
-                headers=_API_HEADERS,
+                headers=settings.vk_api_headers,
                 timeout=30,
             )
         except Exception as exc:
@@ -91,7 +72,7 @@ class VkClient:
                 resp = self._session.post(
                     url,
                     data={**clean_params, "access_token": token},
-                    headers=_API_HEADERS,
+                    headers=settings.vk_api_headers,
                     timeout=30,
                 )
 
@@ -106,15 +87,15 @@ class VkClient:
                     code = err.get("error_code")
                     msg = err.get("error_msg", "Bilinmeyen VK hatası")
 
-                    if code in _ERR_TOKEN:
+                    if code in settings.vk_error_token:
                         if not token_refreshed:
                             token_refreshed = True
                             self._get_token(force=True)
                             continue
                         raise VkAuthError(f"VK yetkilendirme hatası ({code}): {msg}")
-                    if code in _ERR_NOT_FOUND:
+                    if code in settings.vk_error_not_found:
                         raise VkNotFoundError(f"Erişilemeyen/bulunamayan kaynak ({code}): {msg}")
-                    if code in _ERR_RATE or code in _ERR_TRANSIENT:
+                    if code in settings.vk_error_rate or code in settings.vk_error_transient:
                         raise VkTransientError(f"VK geçici hata ({code}): {msg}")
                     raise VkScraperError(f"VK API hatası ({code}): {msg}")
 
@@ -152,7 +133,7 @@ class VkClient:
         offset = 0
 
         while len(collected) < limit:
-            count = min(POSTS_PER_PAGE, limit - len(collected))
+            count = min(settings.vk_post_per_page, limit - len(collected))
             resp = self._call("wall.get", {"owner_id": vk_owner_id, "offset": offset, "count": count})
             items = resp.get("items") or []
             if not items:
