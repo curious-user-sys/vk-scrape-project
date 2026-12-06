@@ -12,6 +12,22 @@ from app.exceptions.exceptions import (
     VkTransientError,
 )
 
+HTTP_TIMEOUT_SECONDS = 30
+TOKEN_REFRESH_MARGIN_SECONDS = 1800
+DEFAULT_TOKEN_TTL_SECONDS = 24 * 3600
+
+
+def _raise_for_error_code(code: int | None, msg: str) -> None:
+    """VK API hata kodunu uygun özel istisna sınıfına dönüştürür."""
+    if code in settings.vk_error_not_found:
+        raise VkNotFoundError(
+            f"Erişilemeyen/bulunamayan kaynak ({code}): {msg}"
+        )
+    if code in settings.vk_error_rate or code in settings.vk_error_transient:
+        raise VkTransientError(f"VK geçici hata ({code}): {msg}")
+    raise VkScraperError(f"VK API hatası ({code}): {msg}")
+
+
 class VkClient:
     """VK API ile HTTP iletişimini, anonim token yönetimini ve retry akışını yönetir."""
 
@@ -37,7 +53,7 @@ class VkClient:
                     "app_id": settings.vk_app_id,
                 },
                 headers=settings.vk_api_headers,
-                timeout=30,
+                timeout=HTTP_TIMEOUT_SECONDS,
             )
         except Exception as exc:
             raise VkTransientError(f"Token isteği başarısız: {exc}") from exc
@@ -53,12 +69,12 @@ class VkClient:
         if payload.get("type") != "okay" or not token:
             raise VkAuthError("Anonim token üretilemedi.")
 
-        expires = float(data.get("expired_at") or (time.time() + 24 * 3600))
+        expires = float(data.get("expired_at") or (time.time() + DEFAULT_TOKEN_TTL_SECONDS))
         return token, expires
 
     def _get_token(self, force: bool = False) -> str:
         with self._token_lock:
-            if not force and self._token and time.time() < self._token_expires - 1800:
+            if not force and self._token and time.time() < self._token_expires - TOKEN_REFRESH_MARGIN_SECONDS:
                 return self._token
             self._token, self._token_expires = self._mint_token()
             return self._token
@@ -79,7 +95,7 @@ class VkClient:
                     url,
                     data={**clean_params, "access_token": token},
                     headers=settings.vk_api_headers,
-                    timeout=30,
+                    timeout=HTTP_TIMEOUT_SECONDS,
                 )
 
                 if resp.status_code in (403, 429) or resp.status_code >= 500:
@@ -99,13 +115,7 @@ class VkClient:
                             self._get_token(force=True)
                             continue
                         raise VkAuthError(f"VK yetkilendirme hatası ({code}): {msg}")
-                    if code in settings.vk_error_not_found:
-                        raise VkNotFoundError(
-                            f"Erişilemeyen/bulunamayan kaynak ({code}): {msg}"
-                        )
-                    if code in settings.vk_error_rate or code in settings.vk_error_transient:
-                        raise VkTransientError(f"VK geçici hata ({code}): {msg}")
-                    raise VkScraperError(f"VK API hatası ({code}): {msg}")
+                    _raise_for_error_code(code, msg)
 
                 if self.request_delay > 0:
                     time.sleep(self.request_delay)

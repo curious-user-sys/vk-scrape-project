@@ -4,9 +4,8 @@ import threading
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.exceptions.exceptions import DuplicateSourceError, VkScraperError
-from app.models.vk import Source, UserFollower, utcnow
+from app.models.vk import Source, UserFollower
 from app.scraper.community import resolve_community, search_communities
 from app.scraper.user import (
     fetch_user_followers_page,
@@ -14,10 +13,8 @@ from app.scraper.user import (
     resolve_user,
 )
 from app.scraper.vk_client import VkClient
-
-
-def _source_exists(db: Session, source_id: int) -> bool:
-    return db.query(Source.id).filter(Source.id == source_id).first() is not None
+from app.services.common import source_exists as _source_exists
+from app.services.followers import list_users_followers, upsert_user_followers
 
 
 def _save_new_source(db: Session, *, input_ref: str, info: dict) -> Source:
@@ -136,153 +133,68 @@ def delete_source(db: Session, source_id: int) -> None:
     db.commit()
 
 
-def upsert_user_followers(
+def _stream_initial_followers(
     db: Session,
+    vk_client: VkClient,
     source_id: int,
-    followers_data: list[dict],
-    total_reported: int | None = None,
-    fetched_in_run: int | None = None,
-    mark_missing_as_unfollowed: bool = True,
-) -> dict:
-    """Takipçileri (source_id, vk_user_id) üzerinden ekler/günceller ve düşenleri unfollowed_at ile işaretler."""
-    site = settings.vk_api_origin
-    now = utcnow()
-    fetched_map: dict[int, dict] = {}
+    max_follower_pages: int,
+    follower_page_size: int,
+):
+    """Kaynak oluşturma akışında takipçileri sayfalı çekip her sayfada güncel Source kaydını yield eder."""
+    offset = 0
+    total_reported: int | None = None
+    fetched_count = 0
 
-    for item in followers_data or []:
-        raw_id = item.get("vk_user_id") if item.get("vk_user_id") is not None else item.get("id")
-        if raw_id is None:
-            continue
-        vk_uid = int(raw_id)
-        screen_name = item.get("screen_name")
-        full_name = item.get("full_name") or item.get("name") or f"id{vk_uid}"
-        photo_url = item.get("photo_url") if item.get("photo_url") is not None else item.get("photo")
-        profile_url = (
-            item.get("profile_url")
-            or item.get("url")
-            or f"{site}/{screen_name or f'id{vk_uid}'}"
-        )
-        fetched_map[vk_uid] = {
-            "vk_user_id": vk_uid,
-            "full_name": full_name,
-            "screen_name": screen_name,
-            "photo_url": photo_url,
-            "profile_url": profile_url,
-        }
+    for _ in range(max_follower_pages):
+        current = db.query(Source).filter(Source.id == source_id).first()
+        if not current:
+            return
 
-    existing_rows = (
-        db.query(UserFollower)
-        .filter(UserFollower.source_id == source_id)
-        .all()
-    )
-    existing_by_vk_id = {r.vk_user_id: r for r in existing_rows}
-
-    for vk_uid, data in fetched_map.items():
-        existing = existing_by_vk_id.get(vk_uid)
-        if existing:
-            existing.full_name = data["full_name"]
-            existing.screen_name = data["screen_name"]
-            existing.photo_url = data["photo_url"]
-            existing.profile_url = data["profile_url"]
-            existing.last_seen_at = now
-            if not existing.is_following:
-                existing.is_following = True
-                existing.unfollowed_at = None
-        else:
-            db.add(
-                UserFollower(
-                    source_id=source_id,
-                    vk_user_id=vk_uid,
-                    full_name=data["full_name"],
-                    screen_name=data["screen_name"],
-                    photo_url=data["photo_url"],
-                    profile_url=data["profile_url"],
-                    is_following=True,
-                    first_seen_at=now,
-                    last_seen_at=now,
-                    unfollowed_at=None,
-                )
+        try:
+            f_total, batch = fetch_user_followers_page(
+                vk_client, current.vk_owner_id, offset=offset, count=follower_page_size
             )
+        except VkScraperError as exc:
+            updated = _update_source_profile_data(
+                db,
+                current.id,
+                followers_summary={
+                    "accessible": False,
+                    "total": total_reported,
+                    "stored_total": db.query(UserFollower).filter(UserFollower.source_id == current.id).count(),
+                    "fetched_in_run": fetched_count,
+                    "error": str(exc),
+                },
+            )
+            if updated:
+                yield {"stage": "followers", "data": updated}
+            break
 
-    if mark_missing_as_unfollowed and fetched_map:
-        for existing in existing_rows:
-            if existing.vk_user_id not in fetched_map and existing.is_following:
-                existing.is_following = False
-                existing.unfollowed_at = now
+        if total_reported is None and f_total is not None:
+            total_reported = f_total
 
-    db.flush()
-    all_stored = db.query(UserFollower).filter(UserFollower.source_id == source_id).all()
-    sample_list = [
-        {
-            "id": r.vk_user_id,
-            "name": r.full_name,
-            "photo": r.photo_url,
-            "url": r.profile_url,
-            "is_following": r.is_following,
-            "unfollowed_at": r.unfollowed_at.isoformat() if r.unfollowed_at else None,
-        }
-        for r in all_stored[:50]
-    ]
+        if not batch:
+            break
 
-    return {
-        "accessible": True,
-        "total": total_reported if total_reported is not None else len(all_stored),
-        "stored_total": len(all_stored),
-        "fetched_in_run": fetched_in_run if fetched_in_run is not None else len(fetched_map),
-        "sample": sample_list,
-    }
-
-
-def list_users_followers(
-    db: Session,
-    source_id: int,
-    *,
-    q: str | None = None,
-    only_unfollowed: bool = False,
-    page: int = 1,
-    page_size: int = 25,
-) -> dict:
-    """Bir kaynağın takipçilerini filtrelenmiş ve sayfalanmış olarak döner."""
-    query = db.query(UserFollower).filter(UserFollower.source_id == source_id)
-
-    if only_unfollowed:
-        query = query.filter(UserFollower.is_following.is_(False))
-    if q and q.strip():
-        term = f"%{q.strip()}%"
-        query = query.filter(
-            (UserFollower.full_name.ilike(term))
-            | (UserFollower.screen_name.ilike(term))
-            | (UserFollower.profile_url.ilike(term))
+        fetched_count += len(batch)
+        # Yeni kaynak oluşturulduğu için önceki sayfaları unfollow işaretlemiyoruz
+        followers_summary = upsert_user_followers(
+            db,
+            current.id,
+            batch,
+            total_reported=total_reported,
+            fetched_in_run=fetched_count,
+            mark_missing_as_unfollowed=False,
         )
 
-    total = query.count()
-    items = (
-        query.order_by(UserFollower.is_following.desc(), UserFollower.last_seen_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
+        updated = _update_source_profile_data(db, current.id, followers_summary=followers_summary)
+        if not updated:
+            return
+        yield {"stage": "followers", "data": updated}
 
-    return {
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": max(1, (total + page_size - 1) // page_size),
-        "items": [
-            {
-                "id": r.vk_user_id,
-                "name": r.full_name,
-                "screen_name": r.screen_name,
-                "photo": r.photo_url,
-                "url": r.profile_url,
-                "is_following": r.is_following,
-                "first_seen_at": r.first_seen_at.isoformat() if r.first_seen_at else None,
-                "last_seen_at": r.last_seen_at.isoformat() if r.last_seen_at else None,
-                "unfollowed_at": r.unfollowed_at.isoformat() if r.unfollowed_at else None,
-            }
-            for r in items
-        ],
-    }
+        if len(batch) < follower_page_size:
+            break
+        offset += len(batch)
 
 
 def stream_create_source(
@@ -333,61 +245,42 @@ def stream_create_source(
     if source is None:
         return
 
-    offset = 0
+    yield from _stream_initial_followers(
+        db, vk_client, source.id, max_follower_pages, follower_page_size
+    )
+
+
+def _fetch_all_followers(
+    client: VkClient,
+    source_owner_id: int,
+    max_pages: int,
+    page_size: int,
+    active_event: threading.Event,
+) -> tuple[list[dict], int | None]:
+    """Kullanıcının takipçilerini durdurma sinyaline uyarak sayfalı olarak toplar."""
+    all_followers: list[dict] = []
     total_reported: int | None = None
-    fetched_count = 0
+    offset = 0
 
-    for _ in range(max_follower_pages):
-        current = db.query(Source).filter(Source.id == source.id).first()
-        if not current:
-            return
-
-        try:
-            f_total, batch = fetch_user_followers_page(
-                vk_client, current.vk_owner_id, offset=offset, count=follower_page_size
-            )
-        except VkScraperError as exc:
-            updated = _update_source_profile_data(
-                db,
-                current.id,
-                followers_summary={
-                    "accessible": False,
-                    "total": total_reported,
-                    "stored_total": db.query(UserFollower).filter(UserFollower.source_id == current.id).count(),
-                    "fetched_in_run": fetched_count,
-                    "error": str(exc),
-                },
-            )
-            if updated:
-                yield {"stage": "followers", "data": updated}
+    for _ in range(max_pages):
+        if active_event.is_set():
             break
 
+        f_total, batch = fetch_user_followers_page(
+            client, source_owner_id, offset=offset, count=page_size
+        )
         if total_reported is None and f_total is not None:
             total_reported = f_total
-
         if not batch:
             break
 
-        fetched_count += len(batch)
-        # Yeni kaynak oluşturulduğu için önceki sayfaları unfollow işaretlemiyoruz
-        followers_summary = upsert_user_followers(
-            db,
-            current.id,
-            batch,
-            total_reported=total_reported,
-            fetched_in_run=fetched_count,
-            mark_missing_as_unfollowed=False,
-        )
+        all_followers.extend(batch)
 
-        updated = _update_source_profile_data(db, current.id, followers_summary=followers_summary)
-        if not updated:
-            return
-        source = updated
-        yield {"stage": "followers", "data": source}
-
-        if len(batch) < follower_page_size:
+        if len(batch) < page_size:
             break
         offset += len(batch)
+
+    return all_followers, total_reported
 
 
 def sync_user_profile(
@@ -415,27 +308,9 @@ def sync_user_profile(
         db.rollback()
         raise LookupError("Kaynak işlem sırasında silindi.")
 
-    all_followers: list[dict] = []
-    total_reported: int | None = None
-    offset = 0
-
-    for _ in range(max_pages):
-        if active_event.is_set():
-            break
-
-        f_total, batch = fetch_user_followers_page(
-            client, source_owner_id, offset=offset, count=page_size
-        )
-        if total_reported is None and f_total is not None:
-            total_reported = f_total
-        if not batch:
-            break
-
-        all_followers.extend(batch)
-
-        if len(batch) < page_size:
-            break
-        offset += len(batch)
+    all_followers, total_reported = _fetch_all_followers(
+        client, source_owner_id, max_pages, page_size, active_event
+    )
 
     followers_summary = upsert_user_followers(
         db,

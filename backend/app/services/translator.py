@@ -8,6 +8,11 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 
+TRANSLATE_CHUNK_SIZE = 1800
+MYMEMORY_PIECE_SIZE = 450
+HTTP_TIMEOUT_SECONDS = 15.0
+LINGVA_HOSTS = ("https://lingva.thedaviddiem.com", "https://lingva.ml")
+
 _CACHE_FILE = Path(__file__).resolve().parent.parent.parent / "translation_cache.json"
 _TRANSLATION_CACHE: dict[str, str] = {}
 if _CACHE_FILE.exists():
@@ -22,6 +27,7 @@ _TR_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
 }
 
+
 def _save_cache() -> None:
     try:
         _CACHE_FILE.write_text(
@@ -31,8 +37,8 @@ def _save_cache() -> None:
         pass
 
 
-def _translate_piece(client: httpx.Client, text: str, target: str) -> str:
-    # 1. Google clients5
+def _try_google_clients5(client: httpx.Client, text: str, target: str) -> str | None:
+    """1. Google clients5 uç noktasını dener; başarısızsa None döner."""
     try:
         resp = client.get(
             "https://clients5.google.com/translate_a/t",
@@ -49,8 +55,11 @@ def _translate_piece(client: httpx.Client, text: str, target: str) -> str:
                     return first
     except Exception:
         pass
+    return None
 
-    # 2. Google Mobil HTML
+
+def _try_google_mobile(client: httpx.Client, text: str, target: str) -> str | None:
+    """2. Google Mobil HTML sayfasını dener; başarısızsa None döner."""
     try:
         resp = client.get(
             "https://translate.google.com/m",
@@ -63,9 +72,12 @@ def _translate_piece(client: httpx.Client, text: str, target: str) -> str:
                 return html_lib.unescape(match.group(1)).strip()
     except Exception:
         pass
+    return None
 
-    # 3. Lingva (Google proxy, ayrı IP)
-    for host in ("https://lingva.thedaviddiem.com", "https://lingva.ml"):
+
+def _try_lingva(client: httpx.Client, text: str, target: str) -> str | None:
+    """3. Lingva (Google proxy, ayrı IP) sunucularını sırayla dener."""
+    for host in LINGVA_HOSTS:
         try:
             resp = client.get(
                 f"{host}/api/v1/auto/{target}/{quote(text, safe='')}",
@@ -77,12 +89,15 @@ def _translate_piece(client: httpx.Client, text: str, target: str) -> str:
                     return tr
         except Exception:
             continue
+    return None
 
-    # 4. MyMemory (Kiril varsa ru, yoksa en olarak otomatik seçer)
+
+def _try_mymemory(client: httpx.Client, text: str, target: str) -> str | None:
+    """4. MyMemory servisini parçalı çağırır (Kiril varsa ru, yoksa en seçer)."""
     src_lang = "ru" if _CYRILLIC_RE.search(text) else "en"
     parts: list[str] = []
-    for i in range(0, len(text), 450):
-        piece = text[i : i + 450]
+    for i in range(0, len(text), MYMEMORY_PIECE_SIZE):
+        piece = text[i : i + MYMEMORY_PIECE_SIZE]
         resp = client.get(
             "https://api.mymemory.translated.net/get",
             params={"q": piece, "langpair": f"{src_lang}|{target}"},
@@ -94,6 +109,14 @@ def _translate_piece(client: httpx.Client, text: str, target: str) -> str:
             parts.append(html_lib.unescape(tr))
     if parts:
         return "".join(parts)
+    return None
+
+
+def _translate_piece(client: httpx.Client, text: str, target: str) -> str:
+    for attempt in (_try_google_clients5, _try_google_mobile, _try_lingva, _try_mymemory):
+        result = attempt(client, text, target)
+        if result is not None:
+            return result
 
     raise RuntimeError("Tüm çeviri servisleri yanıt vermedi.")
 
@@ -109,8 +132,8 @@ def translate_post(db: Session, post_id: int, target: str = "tr") -> str:
     if not post.text or not post.text.strip():
         return ""
 
-    chunks = [post.text[i : i + 1800] for i in range(0, len(post.text), 1800)]
-    with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+    chunks = [post.text[i : i + TRANSLATE_CHUNK_SIZE] for i in range(0, len(post.text), TRANSLATE_CHUNK_SIZE)]
+    with httpx.Client(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=True) as client:
         translated = "".join(_translate_piece(client, c, target) for c in chunks)
 
     _TRANSLATION_CACHE[cache_key] = translated

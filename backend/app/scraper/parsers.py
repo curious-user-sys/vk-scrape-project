@@ -12,6 +12,105 @@ _VK_HOSTS = ("vk.com", "vk.ru", "vkontakte.ru")
 _SCREEN_NAME_RE = re.compile(r"^[A-Za-z0-9_.]{2,32}$")
 _NUMERIC_ALIAS_RE = re.compile(r"^(club|public|event)(\d{1,12})$", re.I)
 _USER_ALIAS_RE = re.compile(r"^id(\d{1,12})$", re.I)
+_PHOTO_SIZE_PRIORITY = ["w", "z", "y", "x", "r", "q", "p", "o", "m", "s"]
+
+
+def _extract_vk_path_segment(value: str) -> str:
+    """VK URL veya ham referans metninden ilk path segmentini ayıklar; yalnızca VK hostlarına izin verir."""
+    if value.startswith("//"):
+        value = "https:" + value
+    elif re.match(r"^(m\.|www\.)?(vk\.com|vk\.ru)/", value, re.I):
+        value = "https://" + value
+
+    if value.startswith(("http://", "https://")):
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower()
+        if not any(host == h or host.endswith("." + h) for h in _VK_HOSTS):
+            raise ValueError("Yalnızca vk.com veya vk.ru adresleri kabul edilir.")
+        return parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
+    return value.lstrip("@")
+
+
+def _parse_vk_timestamp(ts) -> datetime:
+    """VK Unix timestamp değerini UTC datetime nesnesine çevirir."""
+    return (
+        datetime.fromtimestamp(int(ts), tz=timezone.utc)
+        if ts
+        else datetime.now(timezone.utc)
+    )
+
+
+def _select_post_photo_url(body: dict, att: dict, post_id: int, owner_id: int) -> str | None:
+    """Gönderi fotoğraf eklentisi içinden en uygun çözünürlüklü URL'yi seçer."""
+    try:
+        import json
+        import traceback
+        from pathlib import Path
+
+        # desktop = Path.home() / "Desktop"
+        # target_dir = desktop if desktop.exists() else Path("/tmp")
+        # debug_path = target_dir / "raw data.txt"
+
+        debug_entry = {
+            "post_id": post_id,
+            "owner_id": owner_id,
+            "photo_body": body,
+            "raw_photo_att": att,
+        }
+        # with debug_path.open("a", encoding="utf-8") as f:
+        #     f.write(f"=== POST {owner_id}_{post_id} ===\n")
+        #     f.write(json.dumps(debug_entry, ensure_ascii=False, indent=2, default=str))
+        #     f.write("\n\n")
+    except Exception:
+        print("Debug txt yazma hatası:\n", traceback.format_exc())
+
+    sizes = body.get("sizes") or []
+    orig = body.get("orig_photo") or {}
+
+    valid_sizes = [
+        s for s in sizes
+        if isinstance(s, dict) and s.get("url")
+    ]
+
+    # Öncelik sırası: yüksek çözünürlüklü standart tipler
+    preferred_order = _PHOTO_SIZE_PRIORITY
+    order_map = {t: idx for idx, t in enumerate(preferred_order)}
+
+    def size_score(s: dict) -> tuple:
+        url = s.get("url", "")
+        is_not_blurred = 1 if "blur=" not in url else 0
+        s_type = s.get("type", "")
+        # Bilinen net tiplerde sıraya göre yüksek puan, bilinmeyenlerde 0
+        type_rank = (len(preferred_order) - order_map[s_type]) if s_type in order_map else 0
+        area = (s.get("width") or 0) * (s.get("height") or 0)
+        return (is_not_blurred, type_rank, area)
+
+    best_size = max(valid_sizes, key=size_score, default=None)
+    photo_url = best_size.get("url") if best_size else None
+
+    # Hiç uygun size bulunamazsa orig_photo'ya düş (blur içermiyorsa veya mecbur kalınırsa)
+    if not photo_url and isinstance(orig, dict) and orig.get("url"):
+        photo_url = orig.get("url")
+
+    # photo_url = orig.get("url") if isinstance(orig, dict) else None
+    # if not photo_url and sizes:
+    #     base_item = next(
+    #         (s for s in sizes if isinstance(s, dict) and s.get("type") == "base" and s.get("url")),
+    #         None,
+    #     )
+    #     if base_item:
+    #         photo_url = base_item.get("url")
+    #     else:
+    #         best = max(
+    #             (s for s in sizes if isinstance(s, dict) and s.get("url")),
+    #             key=lambda s: (s.get("width", 0) or 0) * (s.get("height", 0) or 0),
+    #             default={},
+    #         )
+    #         photo_url = best.get("url")
+
+    # if photo_url:
+    #     item["url"] = photo_url
+    return photo_url
 
 
 def format_relative_label(rel: dict, users_by_id: dict[int, dict], site_url: str) -> str:
@@ -39,19 +138,7 @@ def parse_community_ref(raw_input: str) -> dict:
     if not value:
         raise ValueError("Kaynak adresi boş olamaz.")
 
-    if value.startswith("//"):
-        value = "https:" + value
-    elif re.match(r"^(m\.|www\.)?(vk\.com|vk\.ru)/", value, re.I):
-        value = "https://" + value
-
-    if value.startswith(("http://", "https://")):
-        parsed = urlparse(value)
-        host = (parsed.hostname or "").lower()
-        if not any(host == h or host.endswith("." + h) for h in _VK_HOSTS):
-            raise ValueError("Yalnızca vk.com veya vk.ru adresleri kabul edilir.")
-        segment = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
-    else:
-        segment = value.lstrip("@")
+    segment = _extract_vk_path_segment(value)
 
     if not segment:
         raise ValueError("Geçerli bir VK topluluk kimliği veya URL'si girin.")
@@ -78,19 +165,7 @@ def parse_user_ref(raw_input: str) -> dict:
     if not value:
         raise ValueError("Kişi adresi boş olamaz.")
 
-    if value.startswith("//"):
-        value = "https:" + value
-    elif re.match(r"^(m\.|www\.)?(vk\.com|vk\.ru)/", value, re.I):
-        value = "https://" + value
-
-    if value.startswith(("http://", "https://")):
-        parsed = urlparse(value)
-        host = (parsed.hostname or "").lower()
-        if not any(host == h or host.endswith("." + h) for h in _VK_HOSTS):
-            raise ValueError("Yalnızca vk.com veya vk.ru adresleri kabul edilir.")
-        segment = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
-    else:
-        segment = value.lstrip("@")
+    segment = _extract_vk_path_segment(value)
 
     if not segment:
         raise ValueError("Geçerli bir VK profil kimliği veya URL'si girin.")
@@ -130,12 +205,7 @@ def parse_post(raw: dict, owner_id: int) -> dict:
     chosen_text = own_text if isinstance(own_text, str) and own_text.strip() else repost_text
     clean_text = html_lib.unescape(chosen_text).strip() if isinstance(chosen_text, str) else None
 
-    ts = raw.get("date")
-    published_at = (
-        datetime.fromtimestamp(int(ts), tz=timezone.utc)
-        if ts
-        else datetime.now(timezone.utc)
-    )
+    published_at = _parse_vk_timestamp(raw.get("date"))
 
     raw_attachments = raw.get("attachments")
     if not raw_attachments and repost:
@@ -150,78 +220,9 @@ def parse_post(raw: dict, owner_id: int) -> dict:
 
         item = {"type": att_type}
         if att_type == "photo":
-            try:
-                import json
-                import traceback
-                from pathlib import Path
-
-                # desktop = Path.home() / "Desktop"
-                # target_dir = desktop if desktop.exists() else Path("/tmp")
-                # debug_path = target_dir / "raw data.txt"
-
-                debug_entry = {
-                    "post_id": post_id,
-                    "owner_id": owner_id,
-                    "photo_body": body,
-                    "raw_photo_att": att,
-                }
-                # with debug_path.open("a", encoding="utf-8") as f:
-                #     f.write(f"=== POST {owner_id}_{post_id} ===\n")
-                #     f.write(json.dumps(debug_entry, ensure_ascii=False, indent=2, default=str))
-                #     f.write("\n\n")
-            except Exception:
-                print("Debug txt yazma hatası:\n", traceback.format_exc())
-
-            sizes = body.get("sizes") or []
-            orig = body.get("orig_photo") or {}
-
-            valid_sizes = [
-                s for s in sizes
-                if isinstance(s, dict) and s.get("url")
-            ]
-
-            # Öncelik sırası: yüksek çözünürlüklü standart tipler
-            preferred_order = ["w", "z", "y", "x", "r", "q", "p", "o", "m", "s"]
-            order_map = {t: idx for idx, t in enumerate(preferred_order)}
-
-            def size_score(s: dict) -> tuple:
-                url = s.get("url", "")
-                is_not_blurred = 1 if "blur=" not in url else 0
-                s_type = s.get("type", "")
-                # Bilinen net tiplerde sıraya göre yüksek puan, bilinmeyenlerde 0
-                type_rank = (len(preferred_order) - order_map[s_type]) if s_type in order_map else 0
-                area = (s.get("width") or 0) * (s.get("height") or 0)
-                return (is_not_blurred, type_rank, area)
-
-            best_size = max(valid_sizes, key=size_score, default=None)
-            photo_url = best_size.get("url") if best_size else None
-
-            # Hiç uygun size bulunamazsa orig_photo'ya düş (blur içermiyorsa veya mecbur kalınırsa)
-            if not photo_url and isinstance(orig, dict) and orig.get("url"):
-                photo_url = orig.get("url")
-
+            photo_url = _select_post_photo_url(body, att, post_id, owner_id)
             if photo_url:
                 item["url"] = photo_url
-
-
-            # photo_url = orig.get("url") if isinstance(orig, dict) else None
-            # if not photo_url and sizes:
-            #     base_item = next(
-            #         (s for s in sizes if isinstance(s, dict) and s.get("type") == "base" and s.get("url")),
-            #         None,
-            #     )
-            #     if base_item:
-            #         photo_url = base_item.get("url")
-            #     else:
-            #         best = max(
-            #             (s for s in sizes if isinstance(s, dict) and s.get("url")),
-            #             key=lambda s: (s.get("width", 0) or 0) * (s.get("height", 0) or 0),
-            #             default={},
-            #         )
-            #         photo_url = best.get("url")
-
-            # if photo_url:
-            #     item["url"] = photo_url
         elif att_type == "link":
             item["url"] = body.get("url")
             item["title"] = body.get("title")
@@ -273,12 +274,7 @@ def parse_comment(
     raw_text = raw.get("text")
     clean_text = html_lib.unescape(raw_text).strip() if isinstance(raw_text, str) else None
 
-    ts = raw.get("date")
-    published_at = (
-        datetime.fromtimestamp(int(ts), tz=timezone.utc)
-        if ts
-        else datetime.now(timezone.utc)
-    )
+    published_at = _parse_vk_timestamp(raw.get("date"))
 
     raw_reply_comment = raw.get("reply_to_comment")
     reply_to_vk_comment_id = int(raw_reply_comment) if raw_reply_comment is not None else None
