@@ -9,17 +9,13 @@ from app.db.session import SessionLocal
 from app.models.vk import Post, ScrapeRun, Source, utcnow
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_posts
+from app.services.common import source_exists as _source_exists
 
 # Aktif tarama oturumunu thread-safe şekilde takip eden global durum
 _active_run_id: int | None = None
 _active_stop_event: threading.Event | None = None
 _state_lock = threading.Lock()
 _bg_stop_event = threading.Event()
-
-
-def _source_exists(db: Session, source_id: int) -> bool:
-    """Kaynağın veritabanında hâlâ mevcut olup olmadığını kontrol eder."""
-    return db.query(Source.id).filter(Source.id == source_id).first() is not None
 
 
 def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
@@ -126,6 +122,29 @@ def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[i
     return added, updated
 
 
+def _query_active_sources(db: Session, source_type: str | None) -> list[Source]:
+    """Taranacak aktif kaynakları isteğe bağlı kaynak tipi filtresiyle döner."""
+    q = db.query(Source).filter(Source.is_active.is_(True))
+    if source_type in ("community", "user"):
+        q = q.filter(Source.source_type == source_type)
+    return q.all()
+
+
+def _decide_run_status(
+    was_stopped: bool,
+    errors: list[str],
+    total_added: int,
+    total_updated: int,
+    total_sources: int,
+) -> str:
+    """Tarama sonu durumunu (partial/completed/failed) mevcut kurallara göre belirler."""
+    if was_stopped or (errors and (total_added > 0 or total_updated > 0 or len(errors) < total_sources)):
+        return "partial"
+    if not errors:
+        return "completed"
+    return "failed"
+
+
 def run_collection(
     db: Session,
     limit: int | None = None,
@@ -155,10 +174,7 @@ def run_collection(
     was_stopped = False
 
     try:
-        q = db.query(Source).filter(Source.is_active.is_(True))
-        if source_type in ("community", "user"):
-            q = q.filter(Source.source_type == source_type)
-        sources = q.all()
+        sources = _query_active_sources(db, source_type)
 
         for source in sources:
             if active_event.is_set():
@@ -203,13 +219,9 @@ def run_collection(
         run.added_count = total_added
         run.updated_count = total_updated
         run.error_summary = "\n".join(errors) if errors else None
-
-        if was_stopped or (errors and (total_added > 0 or total_updated > 0 or len(errors) < len(sources))):
-            run.status = "partial"
-        elif not errors:
-            run.status = "completed"
-        else:
-            run.status = "failed"
+        run.status = _decide_run_status(
+            was_stopped, errors, total_added, total_updated, len(sources)
+        )
 
         db.commit()
         db.refresh(run)

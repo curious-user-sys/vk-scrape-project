@@ -9,6 +9,18 @@ from app.models.vk import Comment, Post, Source, utcnow
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_comments
 
+TEXT_PREVIEW_LENGTH = 220
+
+
+def _get_post_with_source(db: Session, post_id: int) -> Post | None:
+    """Gönderiyi ilişkili Source kaydıyla birlikte yükler."""
+    return (
+        db.query(Post)
+        .options(joinedload(Post.source))
+        .filter(Post.id == post_id)
+        .first()
+    )
+
 
 def list_posts(
     db: Session,
@@ -47,7 +59,7 @@ def list_posts(
             "source_title": p.source.title,
             "vk_post_id": p.vk_post_id,
             "url": p.url,
-            "text_preview": (p.text[:220] + "…") if p.text and len(p.text) > 220 else p.text,
+            "text_preview": (p.text[:TEXT_PREVIEW_LENGTH] + "…") if p.text and len(p.text) > TEXT_PREVIEW_LENGTH else p.text,
             "published_at": p.published_at,
             "likes_count": p.likes_count,
             "comments_count": p.comments_count,
@@ -69,12 +81,7 @@ def list_posts(
 
 def get_post_detail(db: Session, post_id: int) -> dict:
     """Tek bir gönderinin tüm detaylarını kaynak bilgisiyle birlikte döner."""
-    post = (
-        db.query(Post)
-        .options(joinedload(Post.source))
-        .filter(Post.id == post_id)
-        .first()
-    )
+    post = _get_post_with_source(db, post_id)
     if not post:
         raise LookupError("Gönderi bulunamadı.")
 
@@ -157,12 +164,7 @@ def sync_comments(
     client: VkClient | None = None,
 ) -> dict:
     """Gönderi yorumlarını VK'dan çeker, DB'ye kaydeder ve sayfalanmış sonucu döner."""
-    post = (
-        db.query(Post)
-        .options(joinedload(Post.source))
-        .filter(Post.id == post_id)
-        .first()
-    )
+    post = _get_post_with_source(db, post_id)
     if not post or not post.source:
         raise LookupError("Gönderi bulunamadı.")
 

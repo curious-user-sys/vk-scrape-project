@@ -2,6 +2,8 @@
 from app.core.config import settings
 from app.scraper.parsers import parse_comment, parse_post
 
+THREAD_COMMENTS_PAGE_SIZE = 100
+
 
 def fetch_posts(client, vk_owner_id: int, limit: int = 100) -> list[dict]:
     """Sayfalı olarak en fazla `limit` güncel duvar gönderisi çeker."""
@@ -83,7 +85,7 @@ def _fetch_remaining_thread_items(
                 "post_id": post_id,
                 "comment_id": top_comment_id,
                 "offset": extra_offset,
-                "count": 100,
+                "count": THREAD_COMMENTS_PAGE_SIZE,
                 "extended": 1,
             },
         )
@@ -102,7 +104,7 @@ def _fetch_remaining_thread_items(
                 seen_ids.add(int(iid))
                 thread_items.append(item)
 
-        if len(extra_batch) < 100:
+        if len(extra_batch) < THREAD_COMMENTS_PAGE_SIZE:
             break
         extra_offset += len(extra_batch)
 

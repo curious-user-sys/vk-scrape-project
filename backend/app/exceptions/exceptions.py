@@ -1,4 +1,4 @@
-#app/scraper/exceptions.py
+# app/exceptions/exceptions.py
 class VkScraperError(Exception):
     """Temel VK hata sınıfı."""
 
