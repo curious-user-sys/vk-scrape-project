@@ -9,6 +9,7 @@ import type {
   PostLiker,
   Source,
   SourceType,
+  ScrapeRun,
   PaginatedComments
 } from "./types";
 
@@ -80,6 +81,8 @@ export const api = {
       "/api/scrape/stop",
       { method: "POST" }
     ),
+  getScrapeRuns: (limit = 100) =>
+    request<ScrapeRun[]>(`/api/scrape/runs?limit=${limit}`),
   getOverview: (source_type?: SourceType) => {
     const qs = source_type ? `?source_type=${source_type}` : "";
     return request<Overview>(`/api/overview${qs}`);

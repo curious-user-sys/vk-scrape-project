@@ -10,6 +10,7 @@ import type {
   PostDetail,
   PostEngagementData,
   Source,
+  ScrapeRun,
   SourceType,
   SubscriptionGroupEntry,
   VideoEntry,
@@ -349,10 +350,48 @@ const STATUS_LABELS: Record<string, string> = {
   failed: "Hatalı",
 };
 
+/** Ham hata metnini değiştirmeden, kullanıcıya kısa ve anlaşılır bir özet gösterir. */
+function getFriendlyErrorMessage(rawError?: string | null, status?: string): string {
+  const error = (rawError || "").toLowerCase();
+
+  if (!error.trim()) {
+    return status === "failed"
+      ? "Toplama işlemi tamamlanamadı. Ayrıntı kaydı bulunmuyor."
+      : "Toplama işlemi sırasında bir hata oluştu.";
+  }
+
+  if (
+    /uniqueviolation|integrityerror|duplicate key|unique constraint|already exists|zaten mevcut|benzersiz.*(kısıt|constraint)/i.test(error)
+  ) {
+    return "Kayıt zaten mevcut";
+  }
+  if (/timeouterror|timed out|timeout|zaman aşımına uğra/i.test(error)) {
+    return "İşlem zaman aşımına uğradı";
+  }
+  if (/connectionerror|connection refused|connection reset|failed to establish.*connection|bağlantı kurulamadı/i.test(error)) {
+    return "Bağlantı kurulamadı";
+  }
+  if (/vk.*(api|error)|api.*vk|vk.com|vkontakte|access_token|invalid token|captcha|too many requests|error code: ?(5|6|9)\b/i.test(error)) {
+    return "VK üzerinden veri alınamadı";
+  }
+  if (/permissionerror|forbidden|status code 403|http 403|unauthorized|status code 401|http 401/i.test(error)) {
+    return "Erişim izni bulunamadı";
+  }
+  if (/not found|status code 404|http 404/i.test(error)) {
+    return "İstenen kayıt veya kaynak bulunamadı";
+  }
+  return "Beklenmeyen bir hata oluştu";
+}
+
 export default function App() {
   const [showEmptyFields, setShowEmptyFields] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [activeTab, setActiveTab] = useState<SourceType>("community");
+  const [activeView, setActiveView] = useState<"sources" | "errors">("sources");
+  const [scrapeRuns, setScrapeRuns] = useState<ScrapeRun[]>([]);
+  const [loadingScrapeRuns, setLoadingScrapeRuns] = useState(false);
+  const [scrapeRunsError, setScrapeRunsError] = useState<string | null>(null);
+  const [expandedErrorRunId, setExpandedErrorRunId] = useState<number | null>(null);
 
   const [overview, setOverview] = useState<Overview | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
@@ -481,6 +520,24 @@ export default function App() {
     setOverview(ov);
     setSources(src);
   }, [activeTab]);
+
+  const loadScrapeErrors = useCallback(async () => {
+    setLoadingScrapeRuns(true);
+    setScrapeRunsError(null);
+    try {
+      const runs = await api.getScrapeRuns(100);
+      setScrapeRuns(runs.filter((run) => Boolean(run.error_summary) || run.status === "failed" || run.status === "partial").slice(0, 20));
+    } catch (err) {
+      setScrapeRunsError(err instanceof Error ? err.message : "Hata geçmişi yüklenemedi.");
+    } finally {
+      setLoadingScrapeRuns(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeView !== "errors") return;
+    loadScrapeErrors();
+  }, [activeView, loadScrapeErrors]);
 
   const loadPosts = useCallback(async () => {
     const data = await api.getPosts({
@@ -648,6 +705,7 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
   };
 
   const handleSwitchTab = (tab: SourceType) => {
+    setActiveView("sources");
     if (tab === activeTab) return;
     cancelTranslationRef.current = true;
     setIsTranslating(false);
@@ -955,7 +1013,7 @@ const addSourceByRef = async (refValue: string) => {
           <p className="muted">VK toplulukları ve kişi profillerini toplama ve inceleme</p>
         </div>
         <div className="source-actions">
-          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.85rem" }}>
+          {activeView === "sources" && <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.85rem" }}>
             <span className="muted">Limit:</span>
             <input
               type="number"
@@ -973,7 +1031,7 @@ const addSourceByRef = async (refValue: string) => {
                 color: "var(--text)",
               }}
             />
-          </label>
+          </label>}
           <button
             type="button"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -995,7 +1053,7 @@ const addSourceByRef = async (refValue: string) => {
               Çeviriyi İptal Et
             </button>
           )}
-          <button
+          {activeView === "sources" && <button
             className="btn-primary"
             onClick={handleTriggerScrape}
             disabled={overview?.is_running}
@@ -1005,8 +1063,8 @@ const addSourceByRef = async (refValue: string) => {
               : activeTab === "community"
               ? "Aktif Toplulukları Topla"
               : "Aktif Kişileri Topla"}             
-          </button>
-          {overview?.is_running && (
+          </button>}
+          {overview?.is_running && activeView === "sources" && (
             <button type="button" className="btn-danger" onClick={handleStopScrape}>
               Toplamayı Durdur
             </button>
@@ -1017,21 +1075,75 @@ const addSourceByRef = async (refValue: string) => {
       {/* Topluluk / Kişi Toggle */}
       <nav className="mode-toggle" aria-label="Kaynak türü seçimi">
         <button
-          className={`toggle-btn ${activeTab === "community" ? "active" : ""}`}
+          className={`toggle-btn ${activeView === "sources" && activeTab === "community" ? "active" : ""}`}
           onClick={() => handleSwitchTab("community")}
         >
           Topluluklar ({communities.length})
         </button>
         <button
-          className={`toggle-btn ${activeTab === "user" ? "active" : ""}`}
+          className={`toggle-btn ${activeView === "sources" && activeTab === "user" ? "active" : ""}`}
           onClick={() => handleSwitchTab("user")}
         >
           Kişiler ({users.length})
+        </button>
+        <button
+          className={`toggle-btn ${activeView === "errors" ? "active" : ""}`}
+          onClick={() => setActiveView("errors")}
+        >
+          Son Hatalar
         </button>
       </nav>
 
       {banner && <div className="banner">{banner}</div>}
 
+      {activeView === "errors" ? (
+        <section className="panel scrape-errors-panel">
+          <div className="errors-heading">
+            <div>
+              <h2>Son 20 Hata</h2>
+              <p className="muted">Hata içeren son toplama işlemleri</p>
+            </div>
+            <button type="button" onClick={loadScrapeErrors} disabled={loadingScrapeRuns}>
+              {loadingScrapeRuns ? "Yükleniyor..." : "Yenile"}
+            </button>
+          </div>
+          {scrapeRunsError && <div className="error-box">{scrapeRunsError}</div>}
+          {loadingScrapeRuns && scrapeRuns.length === 0 ? (
+            <p className="muted">Hata geçmişi yükleniyor...</p>
+          ) : scrapeRuns.length === 0 ? (
+            <div className="empty-state">Henüz kayıtlı bir toplama hatası yok.</div>
+          ) : (
+            <div className="scrape-error-list">
+              {scrapeRuns.map((run) => (
+                <article className="scrape-error-item" key={run.id}>
+                  <div className="scrape-error-meta">
+                    <strong>Çalışma #{run.id}</strong>
+                    <span className={`run-status status-${run.status}`}>{STATUS_LABELS[run.status] || run.status}</span>
+                    <span className="muted">{fmtDate(run.started_at)}</span>
+                  </div>
+                  <div className="muted scrape-error-counts">+{run.added_count} yeni / {run.updated_count} güncel</div>
+                  <button
+                    type="button"
+                    className="friendly-error-toggle"
+                    aria-expanded={expandedErrorRunId === run.id}
+                    onClick={() => setExpandedErrorRunId((current) => current === run.id ? null : run.id)}
+                  >
+                    <span className="friendly-error-label">Hata: {getFriendlyErrorMessage(run.error_summary, run.status)}</span>
+                    <span className="friendly-error-action">{expandedErrorRunId === run.id ? "Ayrıntıyı gizle ▲" : "Ham hata ayrıntısını göster ▼"}</span>
+                  </button>
+                  {expandedErrorRunId === run.id && (
+                    <div className="raw-error-details">
+                      <strong>Orijinal hata mesajı</strong>
+                      <pre>{run.error_summary || "Sunucudan ham hata ayrıntısı gelmedi."}</pre>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : (
+      <>
       {/* Genel Bakış */}
       <section className="cards">
         <div className="card">
@@ -2132,6 +2244,8 @@ const addSourceByRef = async (refValue: string) => {
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

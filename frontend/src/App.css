@@ -541,3 +541,139 @@ h3 {
   margin: 0 0 0.75rem;
   line-height: 1.45;
 }
+/* Son hatalar sekmesi */
+.scrape-errors-panel {
+  max-width: 1100px;
+}
+
+.errors-heading,
+.scrape-error-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.errors-heading h2 {
+  margin-bottom: 0.25rem;
+}
+
+.scrape-error-list {
+  display: grid;
+  gap: 0.85rem;
+  margin-top: 1rem;
+}
+
+.scrape-error-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  min-width: 0;
+}
+
+.scrape-error-meta {
+  justify-content: flex-start;
+}
+
+.scrape-error-counts {
+  margin-top: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.scrape-error-item pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.65rem 0 0;
+  color: var(--error-text);
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.run-status {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.2rem 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.status-partial {
+  background: var(--toggle-bg);
+  color: var(--text-secondary);
+}
+
+.empty-state {
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 2rem 1rem;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* Hata geçmişinde kısa açıklama ve açılır ham hata ayrıntısı */
+.friendly-error-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  margin-top: 0.75rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--toggle-bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.friendly-error-toggle:hover {
+  border-color: var(--text-secondary);
+}
+
+.friendly-error-label {
+  color: var(--error-text);
+  font-weight: 650;
+}
+
+.friendly-error-action {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.raw-error-details {
+  margin-top: 0.65rem;
+  padding: 0.8rem;
+  border: 1px dashed var(--border);
+  border-radius: 7px;
+  background: var(--card-bg, transparent);
+  min-width: 0;
+}
+
+.raw-error-details > strong {
+  display: block;
+  margin-bottom: 0.4rem;
+  font-size: 0.85rem;
+}
+
+.raw-error-details pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  margin: 0;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85rem;
+}
+
+@media (max-width: 600px) {
+  .friendly-error-toggle {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

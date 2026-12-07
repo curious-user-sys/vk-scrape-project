@@ -64,7 +64,7 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
     except VkScraperError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-
+#Aktif-Pasif kaynak
 @router.patch("/sources/{source_id}", response_model=SourceOut)
 def update_source(source_id: int, payload: SourceUpdate, db: Session = Depends(get_db)):
     try:
