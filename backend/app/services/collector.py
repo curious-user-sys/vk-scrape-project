@@ -139,12 +139,12 @@ def run_collection(
     post_limit = limit or settings.default_post_limit
     vk_client = client or VkClient()
     active_event = stop_event or threading.Event()
-
-    run = ScrapeRun(started_at=utcnow(), status="running", added_count=0, updated_count=0)
+    started_a=utcnow()
+    run = ScrapeRun(started_at=started_a, status="running", added_count=0, updated_count=0)
     db.add(run)
     db.commit()
     db.refresh(run)
-
+    
     with _state_lock:
         _active_run_id = run.id
         _active_stop_event = active_event

@@ -380,6 +380,9 @@ function getFriendlyErrorMessage(rawError?: string | null, status?: string): str
   if (/not found|status code 404|http 404/i.test(error)) {
     return "İstenen kayıt veya kaynak bulunamadı";
   }
+    if (/not found|status code 404|http 404/i.test(error)) {
+    return "İstenen kayıt veya kaynak bulunamadı";
+  }
   return "Beklenmeyen bir hata oluştu";
 }
 
