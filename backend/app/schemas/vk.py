@@ -3,9 +3,12 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Any, Literal
 
+SourceType = Literal["community", "user"]
+SyncStatus = Literal["pending", "processing", "ready", "failed"]
+
 class SourceCreate(BaseModel):
     input_ref: str = Field(..., min_length=1, max_length=255, examples=["https://vk.ru/gazeta"])
-    source_type: Literal["community", "user"] = "community"
+    source_type: SourceType  = "community"
 
 class SourceUpdate(BaseModel):
     is_active: bool
@@ -25,6 +28,17 @@ class SourceOut(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+class SourceQueuedOut(BaseModel):
+    source: SourceOut
+    task_id: str | None = None
+    status: SyncStatus = "pending"
+
+
+class SourceStreamEvent(BaseModel):
+    stage: Literal["queued", "card", "profile", "extras", "followers", "complete", "error"]
+    data: SourceOut | dict[str, Any] | None = None
+    status_code: int | None = None
+    detail: str | None = None
 
 class ScrapeTriggerRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=1000)
@@ -44,12 +58,15 @@ class ScrapeRunOut(BaseModel):
 
 
 class OverviewOut(BaseModel):
+    source_type: str
     total_sources: int
     active_sources: int
     total_posts: int
     is_running: bool
     last_run: ScrapeRunOut | None
-
+    task_info: str
+    stop_requested: bool
+    task_id: str | None
 
 class PostListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)

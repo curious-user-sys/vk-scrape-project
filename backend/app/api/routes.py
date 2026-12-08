@@ -2,10 +2,13 @@
 from datetime import datetime
 import json
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from fastapi import APIRouter
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
+from app.models.vk import ScrapeRun, Source
 from app.db.session import SessionLocal, get_db
 from app.exceptions.exceptions import DuplicateSourceError, VkNotFoundError, VkScraperError
 from app.schemas.vk import (
@@ -14,7 +17,6 @@ from app.schemas.vk import (
     PaginatedPostsOut,
     PostDetailOut,
     ScrapeRunOut,
-    ScrapeTriggerRequest,
     SourceCreate,
     SourceOut,
     SourceUpdate,
@@ -24,6 +26,10 @@ from app.services import overview as overview_service
 from app.services import posts as posts_service
 from app.services import sources as sources_service
 from app.services import translator
+from app.services.collector import run_collection_bg, celery_app, request_stop_collection
+from app.tasks.source_tasks import sync_user_source_bg
+
+from celery.result import AsyncResult
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
 
@@ -46,23 +52,34 @@ def get_overview(
 def list_sources(db: Session = Depends(get_db)):
     return sources_service.list_sources(db)
 
-
 @router.post("/sources", response_model=SourceOut, status_code=status.HTTP_201_CREATED)
 def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
     try:
-        return sources_service.create_source(
-            db,
-            input_ref=payload.input_ref,
-            source_type=payload.source_type,
-        )
+        if payload.source_type == "user":
+            source = sources_service.create_user_source_card(db, input_ref=payload.input_ref)
+            sync_user_source_bg.delay(source.id)
+            return source
+        return sources_service.create_community_source(db, input_ref=payload.input_ref)
+    
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except VkNotFoundError as exc:
+        db.rollback()
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except DuplicateSourceError as exc:
+        db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Bu VK kaynağı zaten kayıtlı veya eşzamanlı ekleme çakışması oluştu.",
+        ) from exc
     except VkScraperError as exc:
+        db.rollback()
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
 
 #Aktif-Pasif kaynak
 @router.patch("/sources/{source_id}", response_model=SourceOut)
@@ -111,68 +128,82 @@ def sync_source_profile(source_id: int, db: Session = Depends(get_db)):
     except VkScraperError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-
-@router.post("/sources/stream")
-def create_source_stream(payload: SourceCreate):
-    def event_stream():
-        db = SessionLocal()
-        try:
-            for event in sources_service.stream_create_source(
-                db,
-                input_ref=payload.input_ref,
-                source_type=payload.source_type,
-            ):
-                stage = event.get("stage")
-                data = event.get("data")
-                serialized = (
-                    SourceOut.model_validate(data).model_dump(mode="json")
-                    if stage in ("card", "profile", "extras", "followers", "complete")
-                    and data is not None
-                    else data
-                )
-                yield json.dumps({"stage": stage, "data": serialized}, ensure_ascii=False) + "\n"
-        except ValueError as exc:
-            yield json.dumps({"stage": "error", "status_code": 400, "detail": str(exc)}, ensure_ascii=False) + "\n"
-        except VkNotFoundError as exc:
-            yield json.dumps({"stage": "error", "status_code": 404, "detail": str(exc)}, ensure_ascii=False) + "\n"
-        except DuplicateSourceError as exc:
-            yield json.dumps({"stage": "error", "status_code": 409, "detail": str(exc)}, ensure_ascii=False) + "\n"
-        except VkScraperError as exc:
-            yield json.dumps({"stage": "error", "status_code": 502, "detail": str(exc)}, ensure_ascii=False) + "\n"
-        finally:
-            db.close()
-
-    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
-
-
 # ---- Toplama İşlemi ----
+
+@router.get("/collect/status/{task_id}")
+def get_collection_status(task_id: str, db: Session = Depends(get_db)):
+    clean_task_id = task_id.strip().strip('"').strip("'")
+    res = AsyncResult(clean_task_id, app=celery_app)
+    run = db.query(ScrapeRun).filter(ScrapeRun.task_id == clean_task_id).first()
+
+    data = {
+        "task_id": clean_task_id,
+        "run_id": run.id if run else None,
+        "run_status": run.status if run else None,
+        "stop_requested": run.stop_requested if run else False,
+        "state": res.state,
+        "ready": res.ready(),
+    }
+    if res.failed():
+        data["error"] = str(res.result)
+    elif res.successful():
+        data["result"] = res.result
+    return data
+
+
+@router.post("/scrape/stop")
+def stop_collection(
+    source_type: str | None = Query(default=None, pattern="^(community|user)$"),
+    run_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    print("DURDURMA İSTEĞİ GELDİ")
+    print("run_id:", run_id)
+    print("source_type:", source_type)
+
+    result = request_stop_collection(db, run_id, source_type)
+
+    print("SONUÇ:", result)
+
+    return result
+
+@router.post("/scrape/run")
+def trigger_scrape(
+    limit: int | None = None,
+    source_type: str | None = None,
+    db: Session = Depends(get_db),
+):
+    run = ScrapeRun(
+        status="queued",
+        source_type=source_type or "all",
+        stop_requested=False,
+        added_count=0,
+        updated_count=0,
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    task = run_collection_bg.delay(
+        run_id=run.id,
+        limit=limit,
+        source_type=source_type,
+    )
+
+    run.task_id = task.id
+    db.commit()
+    db.refresh(run)
+
+    return {
+        "run_id": run.id,
+        "task_id": task.id,
+        "status": run.status,
+    }
 
 
 @router.get("/scrape/runs", response_model=list[ScrapeRunOut])
 def list_scrape_runs(limit: int = Query(default=20, ge=1, le=100), db: Session = Depends(get_db)):
     return collector_service.list_scrape_runs(db, limit=limit)
-
-
-@router.post("/scrape/run", status_code=status.HTTP_202_ACCEPTED)
-def trigger_scrape(
-    background_tasks: BackgroundTasks,
-    payload: ScrapeTriggerRequest | None = None,
-    db: Session = Depends(get_db),
-):
-    if collector_service.is_collection_running(db):
-        raise HTTPException(status_code=409, detail="Devam eden bir toplama işlemi zaten var.")
-
-    limit = payload.limit if payload else None
-    source_type = payload.source_type if payload else None
-    background_tasks.add_task(collector_service.run_collection_bg, limit, source_type)
-
-    return {"message": "Toplama işlemi arka planda başlatıldı."}
-
-
-@router.post("/scrape/stop")
-def stop_scrape(db: Session = Depends(get_db)):
-    return collector_service.request_stop_collection(db)
-
 
 # ---- Gönderiler ----
 

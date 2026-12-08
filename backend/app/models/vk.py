@@ -30,6 +30,9 @@ class ScrapeRun(Base):
     added_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_type: Mapped[str] = mapped_column(String(20), default="community", server_default="community", nullable=False)
+    stop_requested: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 class UserFollower(Base):
     __tablename__ = "user_followers"
@@ -50,6 +53,8 @@ class UserFollower(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     unfollowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    source: Mapped["Source"] = relationship("Source", back_populates="followers")
+
 class Source(Base):
     __tablename__ = "sources"
 
@@ -62,11 +67,14 @@ class Source(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     source_type: Mapped[str] = mapped_column(String(20), default="community", server_default="community", nullable=False)
     is_closed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    sync_status: Mapped[str] = mapped_column(String(20), default="ready", server_default="ready", nullable=False, index=True)
+    sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     profile_data: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     posts: Mapped[list["Post"]] = relationship("Post", back_populates="source", cascade="all, delete-orphan")
+    followers: Mapped[list["UserFollower"]] = relationship("UserFollower", back_populates="source", cascade="all, delete-orphan")
 
 
 class Post(Base):

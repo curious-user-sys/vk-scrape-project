@@ -1,12 +1,13 @@
 from datetime import datetime, timezone
+
 from app.models.vk import Comment, Post, Source, UserFollower
 from app.scraper.vk_client import VkTransientError
 from app.services.collector import (
     run_collection,
-    upsert_user_followers,
-    upsert_comments,
     upsert_posts,
 )
+from app.services.posts import upsert_comments
+from app.services.sources import upsert_user_followers
 
 
 def _make_source(db, owner_id=-1001, title="Test Topluluk", source_type="community"):
@@ -116,27 +117,32 @@ def test_upsert_user_followers_dedup_and_unfollow(db):
     assert veli.is_following is False
     assert veli.unfollowed_at is not None
 
+
 def test_run_collection_preserves_saved_data_on_partial_failure(db):
     s1 = _make_source(db, owner_id=-101, title="Sağlam Kaynak")
     s2 = _make_source(db, owner_id=-102, title="Hatalı Kaynak")
 
     class PartialFailClient:
-        def fetch_posts(self, vk_owner_id, limit=100):
-            if vk_owner_id == s2.vk_owner_id:
+        def call(self, method, params=None):
+            owner_id = (params or {}).get("owner_id")
+            if owner_id == s2.vk_owner_id:
                 raise VkTransientError("VK 429 rate limit")
-            return [
-                {
-                    "vk_post_id": 1,
-                    "url": f"https://vk.ru/wall{vk_owner_id}_1",
-                    "text": "Korunan gönderi",
-                    "published_at": datetime(2026, 11, 3, tzinfo=timezone.utc),
-                    "likes_count": 3,
-                    "comments_count": 0,
-                    "reposts_count": 0,
-                    "views_count": 10,
-                    "attachments": [],
-                }
-            ]
+            return {
+                "count": 1,
+                "items": [
+                    {
+                        "id": 1,
+                        "owner_id": owner_id,
+                        "date": int(datetime(2026, 11, 3, tzinfo=timezone.utc).timestamp()),
+                        "text": "Korunan gönderi",
+                        "likes": {"count": 3},
+                        "comments": {"count": 0},
+                        "reposts": {"count": 0},
+                        "views": {"count": 10},
+                        "attachments": [],
+                    }
+                ],
+            }
 
     run = run_collection(db, limit=10, client=PartialFailClient())
     assert run.status == "partial"

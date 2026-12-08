@@ -383,6 +383,9 @@ function getFriendlyErrorMessage(rawError?: string | null, status?: string): str
     if (/not found|status code 404|http 404/i.test(error)) {
     return "İstenen kayıt veya kaynak bulunamadı";
   }
+   if (/ok|status code 404|http 404/i.test(error)) {
+    return "Toplama durduruldu";
+  }
   return "Beklenmeyen bir hata oluştu";
 }
 
@@ -417,6 +420,26 @@ export default function App() {
     setFollowerPage(1);
   }, [selectedUser?.id]);
   
+  const hasSyncingSource = sources.some(
+  (s) => s.sync_status === "pending" || s.sync_status === "processing"
+);
+
+  useEffect(() => {
+    if (!hasSyncingSource) return;
+    const timer = setInterval(async () => {
+      try {
+        const freshSources = await api.getSources();
+        setSources(freshSources);
+        setSelectedUser((prev) =>
+          prev ? freshSources.find((s) => s.id === prev.id) ?? prev : null
+        );
+      } catch {
+        // yoksay
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [hasSyncingSource]);
+
   const [postLimit, setPostLimit] = useState<number>(getInitialPostLimit);
 
   useEffect(() => {
@@ -433,7 +456,11 @@ export default function App() {
   setPostLimit(safeLimit);
   try {
     const res = await api.triggerScrape(activeTab, safeLimit);
-    setBanner(res.message);
+    setBanner(
+    res.status === "queued"
+    ? `Toplama işlemi başlatıldı. (Run #${res.run_id})`
+    : `Toplama durumu: ${res.status}`
+);
     await loadOverviewAndSources();
   } catch (err) {
     setBanner(err instanceof Error ? err.message : "Toplama başlatılamadı.");
@@ -485,7 +512,11 @@ export default function App() {
   // Kaynak ekleme ve canlı topluluk araması
   const [newRef, setNewRef] = useState("");
   const [sourceErr, setSourceErr] = useState<string | null>(null);
-  const [addingSource, setAddingSource] = useState(false);
+  const [addingByType, setAddingByType] = useState<Record<SourceType, boolean>>({
+    community: false,
+    user: false,
+  });
+  const isAddingCurrentTab = addingByType[activeTab];
   const [suggestions, setSuggestions] = useState<CommunitySearchItem[]>([]);
   const [searchingVk, setSearchingVk] = useState(false);
 
@@ -721,108 +752,30 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
   };
 
 const addSourceByRef = async (refValue: string) => {
-    setAddingSource(true);
-    setSourceErr(null);
-    try {
-      if (activeTab === "user") {
-        const baseUrl = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
-        const res = await fetch(`${baseUrl}/api/sources/stream`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ input_ref: refValue, source_type: "user" }),
-        });
-
-        if (!res.ok) {
-          let msg = `HTTP ${res.status}`;
-          try {
-            const err = await res.json();
-            if (err?.detail) msg = String(err.detail);
-          } catch {
-            // yoksay
-          }
-          throw new Error(msg);
-        }
-
-        if (!res.body) {
-          throw new Error("Akış yanıtı alınamadı.");
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-
-            const parsed = JSON.parse(trimmed) as {
-              stage?: string;
-              data?: Source;
-              detail?: string;
-            };
-
-            if (parsed.stage === "error") {
-              throw new Error(parsed.detail || "Kişi eklenemedi.");
-            }
-
-            if (parsed.data) {
-              const updatedSrc = parsed.data;
-              setSources((prev) => {
-                const exists = prev.some((item) => item.id === updatedSrc.id);
-                if (exists) {
-                  return prev.map((item) => (item.id === updatedSrc.id ? updatedSrc : item));
-                }
-                return [updatedSrc, ...prev];
-              });
-              setSelectedUser((prev) =>
-                prev && prev.id === updatedSrc.id ? updatedSrc : prev
-              );
-
-              if (parsed.stage === "followers" && selectedUser?.id === updatedSrc.id) {
-                const followersRes = await api.getSourceFollowers(updatedSrc.id, {
-                  page: 1,
-                  page_size: 25,
-                });
-                setDbFollowers(
-                  Array.isArray(followersRes)
-                    ? followersRes
-                    : followersRes?.items ?? []
-                );
-              }
-            }
-          }
-        }
-
-        setNewRef("");
-        setSuggestions([]);
-        const ov = await api.getOverview("user");
-        setOverview(ov);
-      } else {
-        await api.createSource(refValue, activeTab);
-        setNewRef("");
-        setSuggestions([]);
-        await loadOverviewAndSources();
-      }
-    } catch (err) {
-      setSourceErr(
-        err instanceof Error
-          ? err.message
-          : activeTab === "community"
-          ? "Topluluk eklenemedi."
-          : "Kişi eklenemedi."
-      );
-    } finally {
-      setAddingSource(false);
+  const targetType = activeTab;
+  setAddingByType((prev) => ({ ...prev, [targetType]: true }));
+  setSourceErr(null);
+  try {
+    const created = await api.createSource(refValue, targetType);
+    setSources((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+    if (targetType === activeTab) {
+      setNewRef("");
+      setSuggestions([]);
     }
-  };
+    const ov = await api.getOverview(targetType);
+    if (targetType === activeTab) setOverview(ov);
+  } catch (err) {
+    setSourceErr(
+      err instanceof Error
+        ? err.message
+        : targetType === "community"
+        ? "Topluluk eklenemedi."
+        : "Kişi eklenemedi."
+    );
+  } finally {
+    setAddingByType((prev) => ({ ...prev, [targetType]: false }));
+  }
+};
 
   const handleAddSource = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -988,7 +941,15 @@ const addSourceByRef = async (refValue: string) => {
   const handleStopScrape = async () => {
     setBanner(null);
     try {
-      const res = await api.stopScrape();
+      const targetRunId =
+        overview?.last_run &&
+        (overview.last_run.status === "running" || overview.last_run.status === "queued")
+          ? overview.last_run.id
+          : null;
+      const res = await api.stopScrape({
+        runId: targetRunId,
+        sourceType: activeTab,
+      });
       setBanner(res.message);
       await loadOverviewAndSources();
     } catch (err) {
@@ -1067,8 +1028,13 @@ const addSourceByRef = async (refValue: string) => {
               ? "Aktif Toplulukları Topla"
               : "Aktif Kişileri Topla"}             
           </button>}
-          {overview?.is_running && activeView === "sources" && (
-            <button type="button" className="btn-danger" onClick={handleStopScrape}>
+          {activeView === "sources" && (
+            <button
+              type="button"
+              className="btn-danger"
+              disabled={!overview?.is_running}
+              onClick={handleStopScrape}
+            >
               Toplamayı Durdur
             </button>
           )}
@@ -1209,8 +1175,8 @@ const addSourceByRef = async (refValue: string) => {
               value={newRef}
               onChange={(e) => setNewRef(e.target.value)}
             />
-            <button type="submit" disabled={addingSource}>
-              {addingSource
+            <button type="submit" disabled={isAddingCurrentTab}>
+              {isAddingCurrentTab
                 ? "Ekleniyor..."
                 : activeTab === "community"
                 ? "Topluluk Ekle"
@@ -1228,7 +1194,7 @@ const addSourceByRef = async (refValue: string) => {
                     key={item.id}
                     className="autocomplete-item"
                     onClick={() => addSourceByRef(item.url)}
-                    disabled={addingSource}
+                    disabled={isAddingCurrentTab}
                   >
                     <div className="source-info">
                       {item.photo && <img src={item.photo} alt={item.name} className="avatar-sm" />}
@@ -1282,6 +1248,14 @@ const addSourceByRef = async (refValue: string) => {
                     <div className="source-meta">
                       {srcPostCount !== null && (
                         <span className="meta-chip">{srcPostCount} gönderi</span>
+                      )}
+                      {(s.sync_status === "pending" || s.sync_status === "processing") && (
+                        <span className="meta-chip">Profil ve takipçiler çekiliyor...</span>
+                      )}
+                      {s.sync_status === "failed" && (
+                        <span className="meta-chip error-text">
+                          Senkron hatası{s.sync_error ? `: ${s.sync_error}` : ""}
+                        </span>
                       )}
                       {activeTab === "user" && (
                         <>

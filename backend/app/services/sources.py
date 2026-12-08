@@ -31,6 +31,137 @@ def _save_new_source(db: Session, *, input_ref: str, info: dict) -> Source:
     db.refresh(source)
     return source
 
+def create_user_source_card(
+    db: Session,
+    *,
+    input_ref: str,
+    client: VkClient | None = None,
+) -> Source:
+    """Kullanıcının yalnızca ilk kart bilgisini hızlıca çözer ve sync_status='pending' ile kaydeder."""
+    vk_client = client or VkClient()
+    cleaned_ref = input_ref.strip()
+
+    for event in iter_resolve_user(vk_client, cleaned_ref):
+        if event.get("stage") == "card":
+            info = dict(event.get("data") or {})
+            info["source_type"] = "user"
+            info["sync_status"] = "pending"
+            info["sync_error"] = None
+            return _save_new_source(db, input_ref=cleaned_ref, info=info)
+
+    raise VkScraperError("Kullanıcı profili çözümlenemedi.")
+
+
+def run_user_source_sync(
+    db: Session,
+    source_id: int,
+    *,
+    max_follower_pages: int = 10,
+    follower_page_size: int = 200,
+) -> Source | None:
+    """Celery worker tarafından çağrılır: profil, extras ve takipçileri arka planda doldurur."""
+    source = db.query(Source).filter(Source.id == source_id).first()
+    if not source:
+        return None
+    if source.source_type != "user":
+        source.sync_status = "ready"
+        source.sync_error = None
+        db.commit()
+        return source
+
+    source.sync_status = "processing"
+    source.sync_error = None
+    db.commit()
+
+    vk_client = VkClient()
+    ref_or_id = str(source.vk_owner_id)
+
+    try:
+        # 1) Profil ve extras aşamalı güncelleme (kartı tekrar eklemeden)
+        for event in iter_resolve_user(vk_client, ref_or_id):
+            stage = event.get("stage")
+            if stage == "card":
+                continue
+            if not _source_exists(db, source_id):
+                db.rollback()
+                return None
+            payload = event.get("data") or {}
+            updated = _update_source_profile_data(db, source_id, payload=payload)
+            if not updated:
+                return None
+
+        # 2) Takipçileri sayfalı çekip UserFollower tablosuna yazma
+        offset = 0
+        total_reported: int | None = None
+        fetched_count = 0
+
+        for _ in range(max_follower_pages):
+            current = db.query(Source).filter(Source.id == source_id).first()
+            if not current:
+                return None
+
+            try:
+                f_total, batch = fetch_user_followers_page(
+                    vk_client, current.vk_owner_id, offset=offset, count=follower_page_size
+                )
+            except VkScraperError as exc:
+                _update_source_profile_data(
+                    db,
+                    source_id,
+                    followers_summary={
+                        "accessible": False,
+                        "total": total_reported,
+                        "stored_total": db.query(UserFollower)
+                        .filter(UserFollower.source_id == source_id)
+                        .count(),
+                        "fetched_in_run": fetched_count,
+                        "error": str(exc),
+                    },
+                )
+                break
+
+            if total_reported is None and f_total is not None:
+                total_reported = f_total
+            if not batch:
+                break
+
+            fetched_count += len(batch)
+            followers_summary = upsert_user_followers(
+                db,
+                source_id,
+                batch,
+                total_reported=total_reported,
+                fetched_in_run=fetched_count,
+                mark_missing_as_unfollowed=False,
+            )
+
+            updated = _update_source_profile_data(
+                db, source_id, followers_summary=followers_summary
+            )
+            if not updated:
+                return None
+
+            if len(batch) < follower_page_size:
+                break
+            offset += len(batch)
+
+        final_src = db.query(Source).filter(Source.id == source_id).first()
+        if not final_src:
+            return None
+        final_src.sync_status = "ready"
+        final_src.sync_error = None
+        db.commit()
+        db.refresh(final_src)
+        return final_src
+
+    except Exception as exc:
+        db.rollback()
+        failed_src = db.query(Source).filter(Source.id == source_id).first()
+        if failed_src:
+            failed_src.sync_status = "failed"
+            failed_src.sync_error = str(exc)
+            db.commit()
+        raise
 
 def _update_source_profile_data(
     db: Session,
@@ -145,6 +276,18 @@ def upsert_user_followers(
     mark_missing_as_unfollowed: bool = True,
 ) -> dict:
     """Takipçileri (source_id, vk_user_id) üzerinden ekler/günceller ve düşenleri unfollowed_at ile işaretler."""
+
+    if not db.query(Source.id).filter(Source.id == source_id).first():
+        db.rollback()
+        return {
+            "accessible": False,
+            "total": None,
+            "stored_total": 0,
+            "fetched_in_run": 0,
+            "sample": [],
+            "error": "Kaynak silindiği için takipçi kaydı iptal edildi.",
+        }
+    
     site = settings.vk_api_origin
     now = utcnow()
     fetched_map: dict[int, dict] = {}
@@ -209,6 +352,18 @@ def upsert_user_followers(
             if existing.vk_user_id not in fetched_map and existing.is_following:
                 existing.is_following = False
                 existing.unfollowed_at = now
+
+
+    if not db.query(Source.id).filter(Source.id == source_id).first():
+        db.rollback()
+        return {
+            "accessible": False,
+            "total": None,
+            "stored_total": 0,
+            "fetched_in_run": 0,
+            "sample": [],
+            "error": "İşlem sırasında kaynak silindi",
+        }
 
     db.flush()
     all_stored = db.query(UserFollower).filter(UserFollower.source_id == source_id).all()
@@ -283,110 +438,6 @@ def list_users_followers(
             for r in items
         ],
     }
-
-def stream_create_source(
-    db: Session,
-    *,
-    input_ref: str,
-    source_type: str = "community",
-    client: VkClient | None = None,
-    max_follower_pages: int = 10,
-    follower_page_size: int = 200,
-):
-    """
-    Kullanıcı kaynağını aşamalı oluşturur ve her adımda güncel `Source` kaydını yield eder:
-    - 'card'      : kart anında DB'ye yazılır ve ekrana düşer
-    - 'profile'   : profil detay alanları güncellenir
-    - 'extras'    : takipçiler hariç foto/video/abonelikler güncellenir
-    - 'followers' : extras'tan sonra takipçiler sayfalı çekilip UserFollower tablosuna yazılır
-    Topluluk kaynağı için tek aşamada 'complete' üretir.
-    """
-    vk_client = client or VkClient()
-    cleaned_ref = input_ref.strip()
-
-    if source_type != "user":
-        source = create_community_source(db, input_ref=cleaned_ref, client=vk_client)
-        yield {"stage": "complete", "data": source}
-        return
-
-    source: Source | None = None
-
-    for event in iter_resolve_user(vk_client, cleaned_ref):
-        stage = event.get("stage")
-        payload = event.get("data") or {}
-
-        if stage == "card":
-            source = _save_new_source(db, input_ref=cleaned_ref, info=payload)
-            yield {"stage": "card", "data": source}
-            continue
-
-        if source is None:
-            continue
-
-        updated = _update_source_profile_data(db, source.id, payload=payload)
-        if not updated:
-            return
-        source = updated
-        yield {"stage": stage, "data": source}
-
-    if source is None:
-        return
-
-    offset = 0
-    total_reported: int | None = None
-    fetched_count = 0
-
-    for _ in range(max_follower_pages):
-        current = db.query(Source).filter(Source.id == source.id).first()
-        if not current:
-            return
-
-        try:
-            f_total, batch = fetch_user_followers_page(
-                vk_client, current.vk_owner_id, offset=offset, count=follower_page_size
-            )
-        except VkScraperError as exc:
-            updated = _update_source_profile_data(
-                db,
-                current.id,
-                followers_summary={
-                    "accessible": False,
-                    "total": total_reported,
-                    "stored_total": db.query(UserFollower).filter(UserFollower.source_id == current.id).count(),
-                    "fetched_in_run": fetched_count,
-                    "error": str(exc),
-                },
-            )
-            if updated:
-                yield {"stage": "followers", "data": updated}
-            break
-
-        if total_reported is None and f_total is not None:
-            total_reported = f_total
-
-        if not batch:
-            break
-
-        fetched_count += len(batch)
-        # Yeni kaynak oluşturulduğu için önceki sayfaları unfollow işaretlemiyoruz
-        followers_summary = upsert_user_followers(
-            db,
-            current.id,
-            batch,
-            total_reported=total_reported,
-            fetched_in_run=fetched_count,
-            mark_missing_as_unfollowed=False,
-        )
-
-        updated = _update_source_profile_data(db, current.id, followers_summary=followers_summary)
-        if not updated:
-            return
-        source = updated
-        yield {"stage": "followers", "data": source}
-
-        if len(batch) < follower_page_size:
-            break
-        offset += len(batch)
 
 
 def sync_user_profile(

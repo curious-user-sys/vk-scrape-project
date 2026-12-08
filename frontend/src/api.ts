@@ -76,11 +76,16 @@ async function callVkDirect<T>(
 
 export const api = {
 
-  stopScrape: () =>
-    request<{ stopped: boolean; run_id: number | null; message: string }>(
-      "/api/scrape/stop",
+  stopScrape: (params?: { runId?: number | null; sourceType?: SourceType }) => {
+    const qs = new URLSearchParams();
+    if (params?.runId != null) qs.set("run_id", String(params.runId));
+    if (params?.sourceType) qs.set("source_type", params.sourceType);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ stopped: boolean; run_id: number | null; message: string }>(
+      `/api/scrape/stop${suffix}`,
       { method: "POST" }
-    ),
+    );
+  },
   getScrapeRuns: (limit = 100) =>
     request<ScrapeRun[]>(`/api/scrape/runs?limit=${limit}`),
   getOverview: (source_type?: SourceType) => {
@@ -110,14 +115,20 @@ export const api = {
     }),
   deleteSource: (id: number) =>
     request<void>(`/api/sources/${id}`, { method: "DELETE" }),
-  triggerScrape: (source_type?: SourceType, limit?: number) =>
-    request<{ message: string }>("/api/scrape/run", {
-      method: "POST",
-      body: JSON.stringify({
-        ...(source_type ? { source_type } : {}),
-        ...(limit ? { limit } : {}),
-      }),
-    }),
+  triggerScrape: (source_type?: SourceType, limit?: number) => {
+  const qs = new URLSearchParams();
+
+  if (source_type) qs.set("source_type", source_type);
+  if (limit != null) qs.set("limit", String(limit));
+
+  return request<{
+    run_id: number;
+    task_id: string;
+    status: string;
+  }>(`/api/scrape/run?${qs.toString()}`, {
+    method: "POST",
+  });
+},
   getPosts: (params: {
     q?: string;
     source_id?: string;

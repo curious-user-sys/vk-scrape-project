@@ -213,6 +213,8 @@ export interface Source {
   profile_data?: ProfileData | null;
   created_at: string;
   updated_at: string;
+  sync_status?: "pending" | "processing" | "ready" | "failed";
+  sync_error?: string | null;
 }
 
 export interface ScrapeRun {

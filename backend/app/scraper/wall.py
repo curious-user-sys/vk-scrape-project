@@ -1,35 +1,51 @@
 # app/scraper/wall.py
 from app.core.config import settings
 from app.scraper.parsers import parse_comment, parse_post
+from typing import Callable, Iterator
 
-
-def fetch_posts(client, vk_owner_id: int, limit: int = 100) -> list[dict]:
-    """Sayfalı olarak en fazla `limit` güncel duvar gönderisi çeker."""
-    collected: list[dict] = []
+def fetch_post_batches(
+    client,
+    vk_owner_id: int,
+    limit: int = 100,
+    should_stop: Callable[[], bool] | None = None,
+) -> Iterator[list[dict]]:
+    """Sayfalı olarak en fazla `limit` gönderiyi sayfa (batch) bazında üretir."""
+    fetched_count = 0
     seen_ids: set[int] = set()
     offset = 0
 
-    while len(collected) < limit:
-        count = min(settings.vk_post_per_page, limit - len(collected))
+    while fetched_count < limit:
+        if should_stop is not None and should_stop():
+            break
+
+        count = min(settings.vk_post_per_page, limit - fetched_count)
         resp = client.call("wall.get", {"owner_id": vk_owner_id, "offset": offset, "count": count})
         items = resp.get("items") or []
         if not items:
             break
 
+        batch: list[dict] = []
         for raw in items:
             parsed = parse_post(raw, vk_owner_id)
             pid = parsed["vk_post_id"]
             if pid in seen_ids:
                 continue
             seen_ids.add(pid)
-            collected.append(parsed)
+            batch.append(parsed)
+            fetched_count += 1
+            if fetched_count >= limit:
+                break
+
+        if batch:
+            yield batch
+
+        if should_stop is not None and should_stop():
+            break
 
         offset += len(items)
         total = resp.get("count")
         if len(items) < count or (total is not None and offset >= int(total)):
             break
-
-    return collected
 
 
 def _merge_comment_entities(
