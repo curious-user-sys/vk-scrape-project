@@ -453,7 +453,7 @@ export default function App() {
     const targetDir = exportDir.trim();
     if (!targetDir) {
       setBanner(
-        "Dışa aktarma için önce JSONL klasör yolunu girin (örn: /home/emre/Desktop/vk_exports)."
+        "Dışa aktarma için önce JSONL klasör yolunu girin (örn: /home/Desktop/vk_exports)."
       );
       return;
     }
@@ -1259,7 +1259,7 @@ const addSourceByRef = async (refValue: string) => {
                 <input
                   type="text"
                   className="toolbar-input export-path-input"
-                  placeholder="Opsiyonel kayıt dizini (örn: /home/emre/Desktop/vk_exports)"
+                  placeholder="Opsiyonel kayıt dizini (örn: /home/Desktop/vk_exports)"
                   title="Dolu bırakılırsa çekilen tüm kaynak, profil, gönderi ve yorumlar bu klasöre .jsonl olarak yazılır"
                   value={exportDir}
                   onChange={(e) => setExportDir(e.target.value)}

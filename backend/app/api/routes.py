@@ -307,7 +307,7 @@ def translate_post(post_id: int, target: str = Query(default="tr"), db: Session 
 
 @router.post("/export/jsonl")
 def export_db_to_jsonl(
-    export_dir: str = Query(..., min_length=1, description="Örn: /home/emre/Desktop/vk_exports"),
+    export_dir: str = Query(..., min_length=1, description="Örn: /home/Desktop/vk_exports"),
     source_type: str | None = Query(default=None, pattern="^(community|user)$"),
     db: Session = Depends(get_db),
 ):
