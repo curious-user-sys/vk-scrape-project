@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { api } from "./api";
 import type {
   BackendCommentItem,
@@ -9,8 +17,8 @@ import type {
   PhotoEntry,
   PostDetail,
   PostEngagementData,
-  Source,
   ScrapeRun,
+  Source,
   SourceType,
   SubscriptionGroupEntry,
   VideoEntry,
@@ -18,25 +26,151 @@ import type {
 import "./App.css";
 
 type ThemeMode = "light" | "dark";
+type WorkspaceView = "dashboard" | "explorer" | "sources" | "collector" | "export";
+type DossierTab = "overview" | "followers" | "matrix";
+type JsonlTab = "posts" | "comments" | "users" | "followers";
+type ExplorerSort = "newest" | "oldest" | "likes" | "views";
+type CollectorScope = "community" | "user" | "all";
+type ExportKey = "communities" | "users" | "posts" | "comments" | "followers";
 
 type SourceProgress = {
   source_id: number;
   run_id?: number;
   status: "queued" | "running" | "completed" | "stopped" | "failed";
   fetched: number;
-  target: number;
+  target: number | null;
   added: number;
   updated: number;
   percent: number;
   error?: string | null;
 };
 
-const PROGRESS_STATUS_LABELS: Record<SourceProgress["status"], string> = {
-  queued: "Sırada bekliyor",
-  running: "Çekiliyor",
+type LogEntry = {
+  id: number;
+  ts: string;
+  level: "info" | "ok" | "warn";
+  msg: string;
+};
+
+type ToastItem = {
+  id: number;
+  message: string;
+  tone: "accent" | "success" | "danger";
+};
+
+type FieldInput =
+  | string
+  | number
+  | boolean
+  | Record<string, unknown>
+  | Array<string | number | boolean | Record<string, unknown> | unknown>
+  | unknown
+  | null
+  | undefined;
+
+// --- SVG ICONS (Zero Emoji — ui-design-proposal ile birebir) ---
+const HeartIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+  </svg>
+);
+
+const CommentIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+  </svg>
+);
+
+const ShareIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <polyline points="15 17 20 12 15 7" />
+    <path d="M4 18v-2a4 4 0 0 1 4-4h12" />
+  </svg>
+);
+
+const EyeIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+    <circle cx="12" cy="12" r="3" />
+  </svg>
+);
+
+const LockIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+    <rect x="3" y="11" width="18" height="11" rx="2" />
+    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+  </svg>
+);
+
+const CheckIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+);
+
+const VerifiedIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="var(--accent)" style={{ flexShrink: 0 }}>
+    <path d="M12 2l2.4 2.4 3.4-.3.9 3.3 3 1.7-1.4 3.1 1.4 3.1-3 1.7-.9 3.3-3.4-.3L12 22l-2.4-2.4-3.4.3-.9-3.3-3-1.7 1.4-3.1-1.4-3.1 3-1.7.9-3.3 3.4.3L12 2zm-1.2 13.6 5.2-5.2-1.4-1.4-3.8 3.8-1.8-1.8-1.4 1.4 3.2 3.2z" />
+  </svg>
+);
+
+const PaperclipIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+  </svg>
+);
+
+const RefreshIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+    <path d="M3 3v5h5" />
+    <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+    <path d="M16 16h5v5" />
+  </svg>
+);
+
+const TrashIcon = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <polyline points="3 6 5 6 21 6" />
+    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+  </svg>
+);
+
+const ExtIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    <polyline points="15 3 21 3 21 9" />
+    <line x1="10" y1="14" x2="21" y2="3" />
+  </svg>
+);
+
+const GRADIENTS = [
+  "linear-gradient(135deg,#4f46e5,#06b6d4)",
+  "linear-gradient(135deg,#059669,#14b8a6)",
+  "linear-gradient(135deg,#7c3aed,#ec4899)",
+  "linear-gradient(135deg,#0284c7,#6366f1)",
+  "linear-gradient(135deg,#d97706,#f43f5e)",
+  "linear-gradient(135deg,#e11d48,#8b5cf6)",
+];
+
+const DOT_COLORS = ["#4f46e5", "#059669", "#7c3aed", "#0284c7", "#d97706", "#e11d48"];
+
+const STATUS_LABELS: Record<string, string> = {
+  queued: "Sırada",
+  running: "Çalışıyor",
   completed: "Tamamlandı",
+  partial: "Kısmi",
   stopped: "Durduruldu",
-  failed: "Hata",
+  failed: "Hatalı",
+};
+
+const getGradient = (id: number) => GRADIENTS[Math.abs(id) % GRADIENTS.length];
+const getDotColor = (id: number) => DOT_COLORS[Math.abs(id) % DOT_COLORS.length];
+
+const getInitials = (title: string) => {
+  const parts = title.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return title.slice(0, 2).toUpperCase() || "VK";
 };
 
 const getInitialTheme = (): ThemeMode => {
@@ -44,7 +178,7 @@ const getInitialTheme = (): ThemeMode => {
     const saved = localStorage.getItem("vk_theme");
     if (saved === "dark" || saved === "light") return saved;
   } catch {
-    // depolama erişimi yoksa varsayılan koyu tema kullanılır
+    // varsayılan koyu
   }
   return "dark";
 };
@@ -53,13 +187,11 @@ const getInitialPostLimit = (): number => {
   try {
     const saved = localStorage.getItem("vk_post_limit");
     if (saved) {
-      const parsed = Number(saved);
-      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 1000) {
-        return parsed;
-      }
+      const n = Number(saved);
+      if (Number.isInteger(n) && n >= 1 && n <= 1000) return n;
     }
   } catch {
-    // depolama erişimi yoksa varsayılan 100 kullanılır
+    // varsayılan 100
   }
   return 100;
 };
@@ -72,48 +204,33 @@ const getInitialExportDir = (): string => {
   }
 };
 
+const fmt = (n?: number | null) =>
+  n === null || n === undefined || Number.isNaN(Number(n))
+    ? "—"
+    : new Intl.NumberFormat("tr-TR").format(Number(n));
+
 const fmtDate = (iso?: string | number | null) => {
-  if (iso === null || iso === undefined || iso === "") return "Erişilemez / Veri yok";
+  if (iso === null || iso === undefined || iso === "") return "—";
   const d =
     typeof iso === "number"
       ? new Date(iso > 1e12 ? iso : iso * 1000)
       : new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  return d.toLocaleString("tr-TR");
+  return d.toLocaleString("tr-TR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 };
 
-const fmtNumber = (val?: number | null, fallback = "Erişilemez / Veri yok") => {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return fallback;
-  return Number(val).toLocaleString("tr-TR");
-};
-
-const ExpandableText = ({ text, limit = 140 }: { text: string; limit?: number }) => {
-  const [expanded, setExpanded] = useState(false);
-
-  if (text.length <= limit) {
-    return <span>{text}</span>;
-  }
-
-  return (
-    <span>
-      {expanded ? text : `${text.slice(0, limit).trimEnd()}…`}{" "}
-      <button
-        type="button"
-        onClick={() => setExpanded((prev) => !prev)}
-        style={{
-          background: "none",
-          border: "none",
-          padding: 0,
-          color: "var(--link, #3b82f6)",
-          cursor: "pointer",
-          fontSize: "0.82rem",
-          textDecoration: "underline",
-        }}
-      >
-        {expanded ? "Daralt" : "Genişlet"}
-      </button>
-    </span>
-  );
+const fmtDuration = (start?: string | null, end?: string | null) => {
+  if (!start || !end) return "—";
+  const diffSec = Math.max(0, Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000));
+  if (Number.isNaN(diffSec)) return "—";
+  if (diffSec < 60) return `${diffSec} sn`;
+  return `${Math.floor(diffSec / 60)} dk ${diffSec % 60} sn`;
 };
 
 const hasMeaningfulValue = (val: FieldInput): boolean => {
@@ -121,31 +238,15 @@ const hasMeaningfulValue = (val: FieldInput): boolean => {
   if (typeof val === "boolean") return true;
   if (typeof val === "number") return !Number.isNaN(val);
   if (typeof val === "string") return val.trim().length > 0;
-  if (Array.isArray(val)) {
-    return val.some((item) => hasMeaningfulValue(item as FieldInput));
-  }
+  if (Array.isArray(val)) return val.some((item) => hasMeaningfulValue(item as FieldInput));
   if (typeof val === "object") {
     return Object.values(val).some((v) => hasMeaningfulValue(v as FieldInput));
   }
   return false;
 };
 
-type FieldInput =
-  | string
-  | number
-  | boolean
-  | Record<string, unknown>
-  | Array<string | number | boolean | Record<string, unknown> | unknown>
-  | unknown
-  | null
-  | undefined;
-  
 const formatObjItem = (obj: Record<string, unknown>): string => {
-
-  if (typeof obj.display === "string" && obj.display.trim().length > 0) {
-    return obj.display.trim();
-  }
-
+  if (typeof obj.display === "string" && obj.display.trim().length > 0) return obj.display.trim();
   const priorityKeys = [
     "display",
     "name",
@@ -161,32 +262,20 @@ const formatObjItem = (obj: Record<string, unknown>): string => {
     "group_id",
   ];
   const parts: string[] = [];
-
-for (const key of priorityKeys) {
+  for (const key of priorityKeys) {
     const v = obj[key];
-    if (v !== null && v !== undefined && String(v).trim() !== "") {
-      parts.push(String(v).trim());
-    }
+    if (v !== null && v !== undefined && String(v).trim() !== "") parts.push(String(v).trim());
   }
-
-  // Okul sınıfı varsa ekle
   if (obj.class !== null && obj.class !== undefined && String(obj.class).trim() !== "") {
     parts.push(`Sınıf: ${String(obj.class).trim()}`);
   }
-
-  // Yıl / mezuniyet / tarih aralığı varsa ekle
   const years = [obj.from, obj.to, obj.year, obj.year_graduated, obj.graduation]
     .filter((y) => y !== null && y !== undefined && String(y).trim() !== "")
     .map(String);
-  if (years.length > 0) {
-    parts.push(Array.from(new Set(years)).join("-"));
-  }
+  if (years.length > 0) parts.push(Array.from(new Set(years)).join("-"));
+  if (parts.length > 0) return Array.from(new Set(parts)).join(" · ");
 
-  if (parts.length > 0) {
-    return Array.from(new Set(parts)).join(" · ");
-  }
-
-  const fallbackEntries = Object.entries(obj)
+  return Object.entries(obj)
     .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
     .map(([k, v]) => {
       if (Array.isArray(v)) {
@@ -210,54 +299,77 @@ for (const key of priorityKeys) {
         return `${k}: ${label ? String(label) : JSON.stringify(v)}`;
       }
       return `${k}: ${String(v)}`;
-    });
-
-  return fallbackEntries.join(", ");
+    })
+    .join(", ");
 };
 
-const fmtFieldText = (val?: FieldInput, fallback = "Erişilemez / Veri yok"): string => {
+const fmtFieldText = (val?: FieldInput, fallback = "—"): string => {
   if (val === null || val === undefined) return fallback;
-
   if (Array.isArray(val)) {
     if (val.length === 0) return fallback;
-
-    const formattedItems = val
+    const formatted = val
       .map((item) => {
         if (item === null || item === undefined) return "";
         if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
           return String(item).trim();
         }
-        if (typeof item === "object") {
-          return formatObjItem(item as Record<string, unknown>);
-        }
+        if (typeof item === "object") return formatObjItem(item as Record<string, unknown>);
         return String(item).trim();
       })
       .filter((s) => s.length > 0);
-
-    return formattedItems.length > 0 ? formattedItems.join(" | ") : "Veri yok";
+    return formatted.length > 0 ? formatted.join(" | ") : fallback;
   }
-
   if (typeof val === "object") {
-    const objText = formatObjItem(val as Record<string, unknown>);
-    return objText.length > 0 ? objText : fallback;
+    const txt = formatObjItem(val as Record<string, unknown>);
+    return txt.length > 0 ? txt : fallback;
   }
-
   const str = String(val).trim();
   return str.length > 0 ? str : fallback;
 };
 
-
-interface ProfileFieldRowProps {
-  label: string;
-  value: FieldInput;
-  showEmpty: boolean;
-  customRender?: React.ReactNode;
+function getFriendlyErrorMessage(rawError?: string | null, status?: string): string {
+  const error = (rawError || "").toLowerCase();
+  if (!error.trim()) {
+    return status === "failed"
+      ? "Toplama tamamlanamadı."
+      : "Toplama sırasında hata oluştu.";
+  }
+  if (/uniqueviolation|integrityerror|duplicate key|already exists|zaten mevcut/i.test(error)) {
+    return "Kayıt zaten mevcut";
+  }
+  if (/timeouterror|timed out|timeout|zaman aşım/i.test(error)) return "İşlem zaman aşımına uğradı";
+  if (/connectionerror|connection refused|connection reset|bağlantı kurulamadı/i.test(error)) {
+    return "Bağlantı kurulamadı";
+  }
+  if (/vk.*(api|error)|vk\.com|access_token|invalid token|captcha|too many requests|error code: ?(5|6|9)\b/i.test(error)) {
+    return "VK üzerinden veri alınamadı";
+  }
+  if (/permissionerror|forbidden|403|unauthorized|401/i.test(error)) return "Erişim izni bulunamadı";
+  if (/not found|404/i.test(error)) return "Kayıt veya kaynak bulunamadı";
+  if (/durdurul|stopped|cancel/i.test(error)) return "Toplama durduruldu";
+  return "Beklenmeyen bir hata oluştu";
 }
 
+const ExpandableText = ({ text, limit = 140 }: { text: string; limit?: number }) => {
+  const [expanded, setExpanded] = useState(false);
+  if (text.length <= limit) return <span>{text}</span>;
+  return (
+    <span>
+      {expanded ? text : `${text.slice(0, limit).trimEnd()}…`}{" "}
+      <button
+        type="button"
+        className="inline-link"
+        style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: "11.5px" }}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        {expanded ? "Daralt" : "Genişlet"}
+      </button>
+    </span>
+  );
+};
+
 const renderRelationPartner = (val?: FieldInput) => {
-  if (!val || typeof val !== "object" || Array.isArray(val)) {
-    return fmtFieldText(val, "");
-  }
+  if (!val || typeof val !== "object" || Array.isArray(val)) return fmtFieldText(val, "");
   const rp = val as Record<string, unknown>;
   const fullName = [rp.first_name, rp.last_name]
     .filter((x) => x !== null && x !== undefined && String(x).trim() !== "")
@@ -270,68 +382,53 @@ const renderRelationPartner = (val?: FieldInput) => {
       : id
       ? `https://vk.com/id${id}`
       : "";
-
   const label = fullName || (typeof rp.display === "string" && rp.display.trim()) || "";
-
   if (label && url) {
     return (
       <span>
         {label}{" "}
-        <a href={url} target="_blank" rel="noopener noreferrer">
+        <a className="inline-link" href={url} target="_blank" rel="noopener noreferrer">
           {url}
         </a>
       </span>
     );
   }
-
   if (url) {
     return (
-      <a href={url} target="_blank" rel="noopener noreferrer">
+      <a className="inline-link" href={url} target="_blank" rel="noopener noreferrer">
         {url}
       </a>
     );
   }
-
   return label || formatObjItem(rp);
 };
 
 const renderRelatives = (val?: FieldInput) => {
-  if (!Array.isArray(val) || val.length === 0) {
-    return fmtFieldText(val, "");
-  }
-
+  if (!Array.isArray(val) || val.length === 0) return fmtFieldText(val, "");
   const nodes = val
     .map((item, idx) => {
       if (!item || typeof item !== "object") {
         const text = String(item ?? "").trim();
         return text ? <span key={idx}>{text}</span> : null;
       }
-
       const rel = item as Record<string, unknown>;
       const rawText = typeof rel.display === "string" ? rel.display.trim() : "";
       const urlMatch = rawText.match(/https?:\/\/\S+/);
       const id = rel.id ? String(rel.id).trim() : "";
       const url = urlMatch ? urlMatch[0] : id ? `https://vk.com/id${id}` : "";
-
       const fullName = [rel.first_name, rel.last_name]
         .filter((x) => x !== null && x !== undefined && String(x).trim() !== "")
         .join(" ")
         .trim();
-
-      const cleanedDisplay = rawText
-        .replace(/https?:\/\/\S+/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-
+      const cleanedDisplay = rawText.replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim();
       const nameText = fullName || cleanedDisplay;
       const relType = rel.type ? String(rel.type).trim() : "";
-
       return (
         <span key={idx}>
           {relType ? `${relType}: ` : ""}
           {nameText ? `${nameText} ` : ""}
           {url ? (
-            <a href={url} target="_blank" rel="noopener noreferrer">
+            <a className="inline-link" href={url} target="_blank" rel="noopener noreferrer">
               {url}
             </a>
           ) : (
@@ -341,9 +438,7 @@ const renderRelatives = (val?: FieldInput) => {
       );
     })
     .filter(Boolean);
-
   if (nodes.length === 0) return "";
-
   return (
     <span>
       {nodes.map((node, i) => (
@@ -356,270 +451,174 @@ const renderRelatives = (val?: FieldInput) => {
   );
 };
 
-const ProfileFieldRow = ({ label, value, showEmpty, customRender }: ProfileFieldRowProps) => {
+const KvItem = ({
+  label,
+  value,
+  showEmpty,
+  customRender,
+  full,
+}: {
+  label: string;
+  value: FieldInput;
+  showEmpty: boolean;
+  customRender?: ReactNode;
+  full?: boolean;
+}) => {
   const hasValue = customRender !== undefined ? Boolean(customRender) : hasMeaningfulValue(value);
-
-  if (!hasValue && !showEmpty) {
-    return null;
-  }
-
+  if (!hasValue && !showEmpty) return null;
   return (
-    <div>
-      <strong>{label}:</strong>{" "}
-      {customRender !== undefined ? customRender : fmtFieldText(value, "")}
+    <div className="kv" style={full ? { gridColumn: "1 / -1" } : undefined}>
+      <span>{label}</span>
+      <strong>{customRender !== undefined ? customRender || "—" : fmtFieldText(value, "—")}</strong>
     </div>
   );
 };
 
-const STATUS_LABELS: Record<string, string> = {
-  running: "Çalışıyor",
-  completed: "Tamamlandı",
-  partial: "Kısmen Tamamlandı",
-  failed: "Hatalı",
+const SparkSvg = ({ points, stroke }: { points: number[]; stroke: string }) => {
+  const w = 88;
+  const h = 30;
+  const safe = points.length >= 2 ? points : [1, 2, 2, 3];
+  const max = Math.max(...safe);
+  const min = Math.min(...safe);
+  const span = max - min || 1;
+  const d = safe
+    .map((v, i) => {
+      const x = (i / (safe.length - 1)) * w;
+      const y = h - 3 - ((v - min) / span) * (h - 6);
+      return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} fill="none">
+      <path d={d} stroke={stroke} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
 };
 
-/** Ham hata metnini değiştirmeden, kullanıcıya kısa ve anlaşılır bir özet gösterir. */
-function getFriendlyErrorMessage(rawError?: string | null, status?: string): string {
-  const error = (rawError || "").toLowerCase();
-
-  if (!error.trim()) {
-    return status === "failed"
-      ? "Toplama işlemi tamamlanamadı. Ayrıntı kaydı bulunmuyor."
-      : "Toplama işlemi sırasında bir hata oluştu.";
-  }
-
-  if (
-    /uniqueviolation|integrityerror|duplicate key|unique constraint|already exists|zaten mevcut|benzersiz.*(kısıt|constraint)/i.test(error)
-  ) {
-    return "Kayıt zaten mevcut";
-  }
-  if (/timeouterror|timed out|timeout|zaman aşımına uğra/i.test(error)) {
-    return "İşlem zaman aşımına uğradı";
-  }
-  if (/connectionerror|connection refused|connection reset|failed to establish.*connection|bağlantı kurulamadı/i.test(error)) {
-    return "Bağlantı kurulamadı";
-  }
-  if (/vk.*(api|error)|api.*vk|vk.com|vkontakte|access_token|invalid token|captcha|too many requests|error code: ?(5|6|9)\b/i.test(error)) {
-    return "VK üzerinden veri alınamadı";
-  }
-  if (/permissionerror|forbidden|status code 403|http 403|unauthorized|status code 401|http 401/i.test(error)) {
-    return "Erişim izni bulunamadı";
-  }
-  if (/not found|status code 404|http 404/i.test(error)) {
-    return "İstenen kayıt veya kaynak bulunamadı";
-  }
-    if (/not found|status code 404|http 404/i.test(error)) {
-    return "İstenen kayıt veya kaynak bulunamadı";
-  }
-   if (/ok|status code 404|http 404/i.test(error)) {
-    return "Toplama durduruldu";
-  }
-  return "Beklenmeyen bir hata oluştu";
-}
-
 export default function App() {
-  const [showEmptyFields, setShowEmptyFields] = useState(false);
+  // Tema, kapsam & görünüm
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
-  const [activeTab, setActiveTab] = useState<SourceType>("community");
-  const [activeView, setActiveView] = useState<"sources" | "errors">("sources");
-  const [scrapeRuns, setScrapeRuns] = useState<ScrapeRun[]>([]);
-  const [loadingScrapeRuns, setLoadingScrapeRuns] = useState(false);
-  const [scrapeRunsError, setScrapeRunsError] = useState<string | null>(null);
-  const [expandedErrorRunId, setExpandedErrorRunId] = useState<number | null>(null);
+  const [mode, setMode] = useState<SourceType>("community");
+  const [view, setView] = useState<WorkspaceView>("dashboard");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  // Sağlık ölçümü & Toasts
+  const [apiLatencyMs, setApiLatencyMs] = useState<number | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastIdRef = useRef(1);
+
+  const toast = useCallback((message: string, tone: ToastItem["tone"] = "accent") => {
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3100);
+  }, []);
+
+  // Canlı Görev Konsolu logları
+  const logIdRef = useRef(1);
+  const [logs, setLogs] = useState<LogEntry[]>(() => [
+    {
+      id: 0,
+      ts: new Date().toTimeString().slice(0, 8),
+      level: "info",
+      msg: "VK Pulse Studio hazır — backend bağlantısı dinleniyor.",
+    },
+  ]);
+
+  const appendLog = useCallback((level: LogEntry["level"], msg: string) => {
+    const id = logIdRef.current++;
+    const ts = new Date().toTimeString().slice(0, 8);
+    setLogs((prev) => [...prev.slice(-45), { id, ts, level, msg }]);
+  }, []);
+
+  // Backend verileri
   const [overview, setOverview] = useState<Overview | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
   const [progressMap, setProgressMap] = useState<Record<number, SourceProgress>>({});
   const [posts, setPosts] = useState<PaginatedPosts | null>(null);
-  const [syncingProfileId, setSyncingProfileId] = useState<number | null>(null);
-  // const [syncingFollowersId, setSyncingFollowersId] = useState<number | null>(null);
-  const [selectedPost, setSelectedPost] = useState<PostDetail | null>(null);
-  const [engagement, setEngagement] = useState<PostEngagementData | null>(null);
-  const [loadingEngagement, setLoadingEngagement] = useState(false);
-  const [selectedUser, setSelectedUser] = useState<Source | null>(null);
+  const [scrapeRuns, setScrapeRuns] = useState<ScrapeRun[]>([]);
+  const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
 
-  const [exportDir, setExportDir] = useState<string>(getInitialExportDir);
-  const [isExportingJsonl, setIsExportingJsonl] = useState(false);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("vk_jsonl_export_dir", exportDir);
-    } catch {
-      // yoksay
-    }
-  }, [exportDir]);
-
-  const handleExportJsonl = async () => {
-    const targetDir = exportDir.trim();
-    if (!targetDir) {
-      setBanner(
-        "Dışa aktarma için önce JSONL klasör yolunu girin (örn: /home/Desktop/vk_exports)."
-      );
-      return;
-    }
-    setBanner(null);
-    setIsExportingJsonl(true);
-    try {
-      const res = await api.exportJsonl(targetDir);
-      setBanner(
-        `DB dışa aktarıldı (${res.export_dir}): ${res.communities} topluluk, ${res.users} kişi, ${res.followers} takipçi, ${res.posts} gönderi, ${res.comments} yorum.`
-      );
-    } catch (err) {
-      setBanner(
-        err instanceof Error ? err.message : "JSONL dışa aktarma başarısız."
-      );
-    } finally {
-      setIsExportingJsonl(false);
-    }
-  };
-
-  const [showAllSubGroups, setShowAllSubGroups] = useState(false);
-
-  useEffect(() => {
-    setShowAllSubGroups(false);
-  }, [selectedUser?.id]);
-
-  useEffect(() => {
-    setFollowerSearch("");
-    setFollowerPage(1);
-  }, [selectedUser?.id]);
-  
-  const hasSyncingSource = sources.some(
-  (s) => s.sync_status === "pending" || s.sync_status === "processing"
-);
-
-  useEffect(() => {
-    if (!hasSyncingSource) return;
-    const timer = setInterval(async () => {
-      try {
-        const freshSources = await api.getSources();
-        setSources(freshSources);
-        setSelectedUser((prev) =>
-          prev ? freshSources.find((s) => s.id === prev.id) ?? prev : null
-        );
-      } catch {
-        // yoksay
-      }
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [hasSyncingSource]);
-
-  const [postLimit, setPostLimit] = useState<number>(getInitialPostLimit);
-  const [scrapeMode, setScrapeMode] = useState<"date" | "count" >("date");
-  const [scrapeStartDate, setScrapeStartDate] = useState("");
-  const [scrapeStartTime, setScrapeStartTime] = useState("");
-  const [scrapeEndDate, setScrapeEndDate] = useState("");
-  const [scrapeEndTime, setScrapeEndTime] = useState("");
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("vk_post_limit", String(postLimit));
-    } catch {
-      // yoksay
-    }
-  }, [postLimit]);
-
- const handleTriggerScrape = async () => {
-  setBanner(null);
-  try {
-    let res;
-    if (scrapeMode === "date") {
-      if (!scrapeStartDate) {
-        setBanner("Tarih modunda en az başlangıç tarihini seçmelisiniz.");
-        return;
-      }
-      res = await api.triggerScrape(activeTab, {
-        start_date: scrapeStartDate,
-        start_time: scrapeStartTime || undefined,
-        end_date: scrapeEndDate || undefined,
-        end_time: scrapeEndTime || undefined,
-        export_dir: exportDir.trim() || undefined,
-      });
-    } else {
-      const safeLimit = Math.min(1000, Math.max(1, Number(postLimit) || 100));
-      setPostLimit(safeLimit);
-      res = await api.triggerScrape(activeTab, { limit: safeLimit, export_dir: exportDir.trim() || undefined,});
-    }
-    setBanner(
-      res.status === "queued"
-        ? `Toplama işlemi başlatıldı. (Run #${res.run_id})`
-        : `Toplama durumu: ${res.status}`
-    );
-    await loadOverviewAndSources();
-  } catch (err) {
-    setBanner(err instanceof Error ? err.message : "Toplama başlatılamadı.");
-  }
-  };
-
-  const handleSyncProfile = async (s: Source) => {
-    setBanner(null);
-    setSyncingProfileId(s.id);
-    try {
-      const updated = await api.syncSourceProfile(s.id, exportDir.trim() || undefined);
-      setSources((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-      setSelectedUser((prev) => (prev && prev.id === updated.id ? updated : prev));
-      setBanner(`"${updated.title}" profili güncellendi.`);
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : "Profil güncellenemedi.");
-    } finally {
-      setSyncingProfileId(null);
-    }
-  };
-
-  // const handleSyncFollowers = async (s: Source) => {
-  //   setBanner(null);
-  //   // setSyncingFollowersId(s.id);
-  //   try {
-  //     const res = await api.syncSourceFollowers(s.id);
-  //     setBanner(
-  //       `"${s.title}" takipçileri güncellendi (${res.fetched_in_run} çekildi, toplam ${res.stored_total} kayıt).`
-  //     );
-  //     if (selectedUser?.id === s.id) {
-  //       setFollowerPage(1);
-  //       const followersRes = await api.getSourceFollowers(s.id, {
-  //         q: followerSearch,
-  //         only_unfollowed: onlyUnfollowed,
-  //         page: 1,
-  //         page_size: 25,
-  //       });
-  //       setDbFollowers(followersRes.items ?? []);
-  //       setDbFollowersTotal(followersRes.total ?? 0);
-  //       setDbFollowersTotalPages(followersRes.total_pages ?? 1);
-  //     }
-  //   } catch (err) {
-  //     setBanner(err instanceof Error ? err.message : "Takipçiler güncellenemedi.");
-  //   } finally {
-  //     // setSyncingFollowersId(null);
-  //   }
-  // };
-
-  // Kaynak ekleme ve canlı topluluk araması
-  const [newRef, setNewRef] = useState("");
-  const [sourceErr, setSourceErr] = useState<string | null>(null);
-  const [addingByType, setAddingByType] = useState<Record<SourceType, boolean>>({
-    community: false,
-    user: false,
-  });
-  const isAddingCurrentTab = addingByType[activeTab];
-  const [suggestions, setSuggestions] = useState<CommunitySearchItem[]>([]);
-  const [searchingVk, setSearchingVk] = useState(false);
-
-  // Filtreler
+  // Explorer filtreleri
   const [q, setQ] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
-  const [sort, setSort] = useState<"desc" | "asc">("desc");
+  const [explorerSort, setExplorerSort] = useState<ExplorerSort>("newest");
   const [page, setPage] = useState(1);
 
-  // Global çeviri aç/kapa, iptal kontrolü ve önbellek
+  // Explorer sağ inceleyici (Inspector)
+  const [selectedPostId, setSelectedPostId] = useState<number | null>(null);
+  const [selectedPost, setSelectedPost] = useState<PostDetail | null>(null);
+  const [loadingPostDetail, setLoadingPostDetail] = useState(false);
+  const [engagement, setEngagement] = useState<PostEngagementData | null>(null);
+  const [loadingEngagement, setLoadingEngagement] = useState(false);
+  const [commentsList, setCommentsList] = useState<BackendCommentItem[]>([]);
+  const [commentsPage, setCommentsPage] = useState(1);
+  const [commentsTotalPages, setCommentsTotalPages] = useState(1);
+  const [commentsTotal, setCommentsTotal] = useState<number | null>(null);
+  const [loadingComments, setLoadingComments] = useState(false);
+  const [commentsError, setCommentsError] = useState<string | null>(null);
+
+  // Toplama Stüdyosu ayarları
+  const [colScope, setColScope] = useState<CollectorScope>("community");
+  const [colLimit, setColLimit] = useState<number>(getInitialPostLimit);
+  const [colStartDate, setColStartDate] = useState("");
+  const [colStartTime, setColStartTime] = useState("00:00");
+  const [colEndDate, setColEndDate] = useState("");
+  const [colEndTime, setColEndTime] = useState("23:59");
+  const [exportDir, setExportDir] = useState<string>(getInitialExportDir);
+
+  // Export Stüdyosu
+  const [isExportingJsonl, setIsExportingJsonl] = useState(false);
+  const [jsonlTab, setJsonlTab] = useState<JsonlTab>("posts");
+  const [exportChecks, setExportChecks] = useState<Record<ExportKey, boolean>>({
+    communities: true,
+    users: true,
+    posts: true,
+    comments: true,
+    followers: true,
+  });
+
+  // Çeviri
   const [translateEnabled, setTranslateEnabled] = useState(false);
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [isTranslating, setIsTranslating] = useState(false);
   const cancelTranslationRef = useRef(false);
 
-  const [banner, setBanner] = useState<string | null>(null);
+  // Overlays: Dossier Drawer, Add Source Modal, Command Palette
+  const [selectedUser, setSelectedUser] = useState<Source | null>(null);
+  const [dossierTab, setDossierTab] = useState<DossierTab>("overview");
+  const [showEmptyFields, setShowEmptyFields] = useState(false);
+  const [showAllProfileFields, setShowAllProfileFields] = useState(false);
+  const [showAllSubGroups, setShowAllSubGroups] = useState(false);
+  const [followerSearch, setFollowerSearch] = useState("");
+  const [onlyUnfollowed, setOnlyUnfollowed] = useState(false);
+  const [followerPage, setFollowerPage] = useState(1);
+  const [dbFollowers, setDbFollowers] = useState<FollowerEntry[]>([]);
+  const [dbFollowersTotal, setDbFollowersTotal] = useState(0);
+  const [dbFollowersTotalPages, setDbFollowersTotalPages] = useState(1);
 
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [newRef, setNewRef] = useState("");
+  const [sourceErr, setSourceErr] = useState<string | null>(null);
+  const [addingSource, setAddingSource] = useState(false);
+  const [suggestions, setSuggestions] = useState<CommunitySearchItem[]>([]);
+  const [searchingVk, setSearchingVk] = useState(false);
+  const [syncingProfileId, setSyncingProfileId] = useState<number | null>(null);
+
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState("");
+
+  // Grafik hover
+  const [hoveredPtIdx, setHoveredPtIdx] = useState<number | null>(null);
+
+  const communities = useMemo(() => sources.filter((s) => s.source_type !== "user"), [sources]);
+  const users = useMemo(() => sources.filter((s) => s.source_type === "user"), [sources]);
+  const visibleSources = mode === "community" ? communities : users;
+
+  // Tema & localStorage
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     try {
@@ -629,93 +628,146 @@ export default function App() {
     }
   }, [theme]);
 
-  const communities = sources.filter((s) => s.source_type !== "user");
-  const users = sources.filter((s) => s.source_type === "user");
-  const visibleSources = activeTab === "community" ? communities : users;
-
-  const loadOverviewAndSources = useCallback(async () => {
-    const [ov, src] = await Promise.all([api.getOverview(activeTab), api.getSources()]);
-    setOverview(ov);
-    setSources(src);
-  }, [activeTab]);
-
-  const loadScrapeErrors = useCallback(async () => {
-    setLoadingScrapeRuns(true);
-    setScrapeRunsError(null);
+  useEffect(() => {
     try {
-      const runs = await api.getScrapeRuns(100);
-      setScrapeRuns(runs.filter((run) => Boolean(run.error_summary) || run.status === "failed" || run.status === "partial").slice(0, 20));
-    } catch (err) {
-      setScrapeRunsError(err instanceof Error ? err.message : "Hata geçmişi yüklenemedi.");
-    } finally {
-      setLoadingScrapeRuns(false);
+      localStorage.setItem("vk_post_limit", String(colLimit));
+    } catch {
+      // yoksay
     }
+  }, [colLimit]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("vk_jsonl_export_dir", exportDir);
+    } catch {
+      // yoksay
+    }
+  }, [exportDir]);
+
+  // Klavye kısayolları
+  const closeOverlays = useCallback(() => {
+    setSelectedUser(null);
+    setAddModalOpen(false);
+    setCmdOpen(false);
   }, []);
 
   useEffect(() => {
-    if (activeView !== "errors") return;
-    loadScrapeErrors();
-  }, [activeView, loadScrapeErrors]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdQuery("");
+        setSelectedUser(null);
+        setAddModalOpen(false);
+        setCmdOpen((v) => !v);
+      } else if (e.key === "Escape") {
+        closeOverlays();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeOverlays]);
+
+  // Veri yükleme
+  const loadOverviewAndSources = useCallback(async () => {
+    const t0 = performance.now();
+    const [ov, src] = await Promise.all([api.getOverview(mode), api.getSources()]);
+    setApiLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
+    setOverview(ov);
+    setSources(src);
+  }, [mode]);
+
+  const loadRuns = useCallback(async () => {
+    try {
+      const runs = await api.getScrapeRuns(100);
+      setScrapeRuns(runs);
+    } catch {
+      // sessiz geç
+    }
+  }, []);
 
   const loadPosts = useCallback(async () => {
+    const backendSort = explorerSort === "oldest" ? "asc" : "desc";
     const data = await api.getPosts({
-      source_type: activeTab,
+      source_type: mode,
       q,
       source_id: sourceId,
       date_from: dateFrom,
       date_to: dateTo,
-      sort,
+      sort: backendSort,
       page,
       page_size: 20,
     });
     setPosts(data);
-  }, [activeTab, q, sourceId, dateFrom, dateTo, sort, page]);
+  }, [mode, q, sourceId, dateFrom, dateTo, explorerSort, page]);
 
   useEffect(() => {
-  window.scrollTo({ top: 0, behavior: "smooth" });
-}, [page]);
+    loadOverviewAndSources().catch((e) => toast(e.message, "danger"));
+    loadRuns();
+  }, [loadOverviewAndSources, loadRuns, toast]);
 
   useEffect(() => {
-    loadOverviewAndSources().catch((e) => setBanner(e.message));
-  }, [loadOverviewAndSources]);
+    loadPosts().catch((e) => toast(e.message, "danger"));
+  }, [loadPosts, toast]);
+
+  // Arka plan senkronizasyon polling
+  const hasSyncingSource = sources.some(
+    (s) => s.sync_status === "pending" || s.sync_status === "processing"
+  );
 
   useEffect(() => {
-    loadPosts().catch((e) => setBanner(e.message));
-  }, [loadPosts]);
-
-  // Toplama çalışıyorsa 3 saniyede bir durumu güncelle
-  useEffect(() => {
-    if (!overview?.is_running) return;
-    const timer = setInterval(async () => {
-      const ov = await api.getOverview(activeTab);
-      setOverview(ov);
-      if (!ov.is_running) {
-        loadOverviewAndSources();
-        loadPosts();
+    if (!hasSyncingSource) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const fresh = await api.getSources();
+        setSources(fresh);
+        setSelectedUser((prev) => (prev ? fresh.find((s) => s.id === prev.id) ?? prev : null));
+      } catch {
+        // yoksay
       }
     }, 3000);
-    return () => clearInterval(timer);
-  }, [overview?.is_running, activeTab, loadOverviewAndSources, loadPosts]);
+    return () => window.clearInterval(timer);
+  }, [hasSyncingSource]);
 
+  // Toplama çalışıyorsa 3sn polling
+  useEffect(() => {
+    if (!overview?.is_running) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const ov = await api.getOverview(mode);
+        setOverview(ov);
+        if (!ov.is_running) {
+          await Promise.all([loadOverviewAndSources(), loadPosts(), loadRuns()]);
+          appendLog(
+            "ok",
+            `Run #${ov.last_run?.id ?? "?"} tamamlandı: +${ov.last_run?.added_count ?? 0} yeni, ${ov.last_run?.updated_count ?? 0} güncel.`
+          );
+          toast(
+            `Toplama tamamlandı: +${ov.last_run?.added_count ?? 0} yeni gönderi, ${ov.last_run?.updated_count ?? 0} güncelleme.`,
+            "success"
+          );
+        }
+      } catch {
+        // yoksay
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [overview?.is_running, mode, loadOverviewAndSources, loadPosts, loadRuns, appendLog, toast]);
+
+  // Progress polling
   useEffect(() => {
     let cancelled = false;
-
     const fetchProgress = async () => {
       try {
-        const res = await fetch("http://127.0.0.1:8000/api/scrape/progress");
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await api.getScrapeProgress();
         if (!cancelled && data?.items) {
           setProgressMap(data.items);
         }
       } catch {
-        // ağ hatasını sessiz geç
+        // sessiz geç
       }
     };
-
     fetchProgress();
     if (!overview?.is_running) return () => { cancelled = true; };
-
     const timer = window.setInterval(fetchProgress, 1000);
     return () => {
       cancelled = true;
@@ -723,52 +775,12 @@ export default function App() {
     };
   }, [overview?.is_running]);
 
-  const [commentsOpen, setCommentsOpen] = useState(true);
-  const [commentsList, setCommentsList] = useState<BackendCommentItem[]>([]);
-  const [commentsPage, setCommentsPage] = useState(1);
-  const [commentsTotalPages, setCommentsTotalPages] = useState(1);
-  const [commentsTotal, setCommentsTotal] = useState<number | null>(null);
-  const [loadingComments, setLoadingComments] = useState(false);
-  const [commentsError, setCommentsError] = useState<string | null>(null);
-
-  const resetCommentState = () => {
-    setCommentsOpen(true);
-    setCommentsList([]);
-    setCommentsPage(1);
-    setCommentsTotalPages(1);
-    setCommentsTotal(null);
-    setLoadingComments(false);
-    setCommentsError(null);
-  };
-
-  const fetchCommentsPage = async (postId: number, targetPage: number) => {
-    setLoadingComments(true);
-    setCommentsError(null);
-    try {
-      const res = await api.getPostComments(postId, targetPage, 10, exportDir.trim() || undefined);
-      const size = res.page_size || 10;
-      const pages = res.total_count > 0 ? Math.ceil(res.total_count / size) : 1;
-      setCommentsTotal(res.total_count);
-      setCommentsPage(res.page);
-      setCommentsTotalPages(pages);
-      setCommentsList(res.items);
-    } catch (err) {
-      setCommentsError(err instanceof Error ? err.message : "Yorumlar yüklenemedi.");
-    } finally {
-      setLoadingComments(false);
-    }
-  };
-
-const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
-  if (targetPage < 1 || targetPage > commentsTotalPages) return;
-  await fetchCommentsPage(postId, targetPage);
-};
-
-  // Topluluk sekmesinde yazarken canlı VK araması (350ms debounce)
+  // Canlı VK topluluk araması
   useEffect(() => {
     const term = newRef.trim();
     if (
-      activeTab !== "community" ||
+      !addModalOpen ||
+      mode !== "community" ||
       term.length < 2 ||
       term.startsWith("http://") ||
       term.startsWith("https://") ||
@@ -778,9 +790,8 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
       setSuggestions([]);
       return;
     }
-
     let cancelled = false;
-    const timer = setTimeout(async () => {
+    const timer = window.setTimeout(async () => {
       setSearchingVk(true);
       try {
         const res = await api.searchCommunities(term);
@@ -791,132 +802,146 @@ const handleGoToCommentsPage = async (postId: number, targetPage: number) => {
         if (!cancelled) setSearchingVk(false);
       }
     }, 350);
-
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      window.clearTimeout(timer);
     };
-  }, [newRef, activeTab]);
+  }, [newRef, mode, addModalOpen]);
 
-  // Çeviri açıksa yalnızca mevcut sayfadaki (posts.items) henüz çevrilmemiş gönderileri çevir
+  // Çeviri kuyruğu
   useEffect(() => {
     if (!translateEnabled || !posts?.items.length) return;
-
-    const currentPageItems = posts.items;
-    const missing = currentPageItems.filter(
-      (p) => p.text_preview && translations[p.id] === undefined
-    );
+    const missing = posts.items.filter((p) => p.text_preview && translations[p.id] === undefined);
     if (missing.length === 0) return;
 
-    let effectCancelled = false;
+    let cancelled = false;
     cancelTranslationRef.current = false;
     setIsTranslating(true);
 
     (async () => {
       for (const p of missing) {
-        if (effectCancelled || cancelTranslationRef.current) break;
+        if (cancelled || cancelTranslationRef.current) break;
         try {
           const res = await api.translatePost(p.id);
-          if (!effectCancelled && !cancelTranslationRef.current) {
+          if (!cancelled && !cancelTranslationRef.current) {
             setTranslations((prev) => ({ ...prev, [p.id]: res.translated_text }));
           }
           await new Promise((r) => setTimeout(r, 200));
         } catch {
-          // Tek bir gönderi hata verirse diğerlerine devam et
+          // devam
         }
       }
-      if (!effectCancelled) setIsTranslating(false);
+      if (!cancelled) setIsTranslating(false);
     })();
 
     return () => {
-      effectCancelled = true;
+      cancelled = true;
     };
   }, [translateEnabled, posts, page]);
 
-  const handleToggleTranslateSwitch = () => {
-    if (isTranslating) {
-      cancelTranslationRef.current = true;
-      setIsTranslating(false);
-      setTranslateEnabled(false);
-      return;
-    }
-    setTranslateEnabled((v) => !v);
-  };
+  // Yorumları çekme & Gönderi detayı
+  const fetchCommentsPage = useCallback(
+    async (postId: number, targetPage: number) => {
+      setLoadingComments(true);
+      setCommentsError(null);
+      try {
+        const res = await api.getPostComments(postId, targetPage, 10, exportDir.trim() || undefined);
+        const size = res.page_size || 10;
+        const pages = res.total_count > 0 ? Math.ceil(res.total_count / size) : 1;
+        setCommentsTotal(res.total_count);
+        setCommentsPage(res.page);
+        setCommentsTotalPages(pages);
+        setCommentsList(res.items);
+      } catch (err) {
+        setCommentsError(err instanceof Error ? err.message : "Yorumlar yüklenemedi.");
+      } finally {
+        setLoadingComments(false);
+      }
+    },
+    [exportDir]
+  );
 
-  const handleCancelTranslation = () => {
-    cancelTranslationRef.current = true;
-    setIsTranslating(false);
-  };
+  const openPostDetail = useCallback(
+    async (id: number) => {
+      setSelectedPostId(id);
+      setLoadingPostDetail(true);
+      setEngagement(null);
+      setLoadingEngagement(true);
+      setCommentsList([]);
+      setCommentsPage(1);
+      setCommentsTotalPages(1);
+      setCommentsTotal(null);
+      setCommentsError(null);
 
-  const handleSwitchTab = (tab: SourceType) => {
-    setActiveView("sources");
-    if (tab === activeTab) return;
-    cancelTranslationRef.current = true;
-    setIsTranslating(false);
-    setActiveTab(tab);
-    setSourceId("");
-    setPage(1);
-    setNewRef("");
-    setSuggestions([]);
-    setSourceErr(null);
-  };
+      try {
+        const detail = await api.getPostDetail(id);
+        setSelectedPost(detail);
 
-const addSourceByRef = async (refValue: string) => {
-  const targetType = activeTab;
-  setAddingByType((prev) => ({ ...prev, [targetType]: true }));
-  setSourceErr(null);
-  try {
-    const created = await api.createSource(refValue, targetType, exportDir.trim() || undefined);
-    setSources((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
-    if (targetType === activeTab) {
-      setNewRef("");
-      setSuggestions([]);
-    }
-    const ov = await api.getOverview(targetType);
-    if (targetType === activeTab) setOverview(ov);
-  } catch (err) {
-    setSourceErr(
-      err instanceof Error
-        ? err.message
-        : targetType === "community"
-        ? "Topluluk eklenemedi."
-        : "Kişi eklenemedi."
-    );
-  } finally {
-    setAddingByType((prev) => ({ ...prev, [targetType]: false }));
-  }
-};
+        if (detail.comments_count > 0) {
+          void fetchCommentsPage(detail.id, 1);
+        } else {
+          setCommentsTotal(0);
+          setCommentsList([]);
+        }
 
-  const handleAddSource = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newRef.trim()) return;
-    await addSourceByRef(newRef.trim());
-  };
+        if (translateEnabled && detail.text && translations[detail.id] === undefined) {
+          api
+            .translatePost(detail.id)
+            .then((res) => setTranslations((prev) => ({ ...prev, [detail.id]: res.translated_text })))
+            .catch(() => {});
+        }
 
-  const handleToggleSource = async (s: Source) => {
-    await api.toggleSource(s.id, !s.is_active);
-    await loadOverviewAndSources();
-  };
+        const src = sources.find((s) => s.id === detail.source_id);
+        const ownerId =
+          detail.vk_owner_id ??
+          (src
+            ? src.source_type === "user"
+              ? Math.abs(src.vk_owner_id)
+              : -Math.abs(src.vk_owner_id)
+            : null);
 
-  const handleDeleteSource = async (id: number) => {
-    if (!confirm("Bu kaynağı ve bağlı gönderilerini silmek istiyor musunuz?")) return;
-    await api.deleteSource(id);
-    await loadOverviewAndSources();
-    await loadPosts();
-  };
+        if (ownerId !== null) {
+          const eng = await api.getPostEngagement(ownerId, detail.vk_post_id);
+          setEngagement(eng);
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "Gönderi detayı yüklenemedi.", "danger");
+      } finally {
+        setLoadingPostDetail(false);
+        setLoadingEngagement(false);
+      }
+    },
+    [fetchCommentsPage, sources, toast, translateEnabled, translations]
+  );
 
-
-  const [followerSearch, setFollowerSearch] = useState("");
-  const [onlyUnfollowed, setOnlyUnfollowed] = useState(false);
-  const [followerPage, setFollowerPage] = useState(1);
-  const [dbFollowers, setDbFollowers] = useState<FollowerEntry[]>([]);
-  const [dbFollowersTotal, setDbFollowersTotal] = useState(0);
-  const [dbFollowersTotalPages, setDbFollowersTotalPages] = useState(1);
+  // Sıralanmış Explorer listesi
+  const explorerPosts = useMemo(() => {
+    const items = [...(posts?.items || [])];
+    if (explorerSort === "likes") items.sort((a, b) => b.likes_count - a.likes_count);
+    if (explorerSort === "views") items.sort((a, b) => (b.views_count || 0) - (a.views_count || 0));
+    return items;
+  }, [posts, explorerSort]);
 
   useEffect(() => {
+    if (view !== "explorer") return;
+    if (!explorerPosts.length) {
+      setSelectedPostId(null);
+      setSelectedPost(null);
+      return;
+    }
+    if (!explorerPosts.some((p) => p.id === selectedPostId)) {
+      void openPostDetail(explorerPosts[0].id);
+    }
+  }, [view, explorerPosts, selectedPostId, openPostDetail]);
+
+  // Dossier takipçi sorgusu
+  useEffect(() => {
+    setDossierTab("overview");
     setFollowerSearch("");
     setOnlyUnfollowed(false);
     setFollowerPage(1);
+    setShowAllSubGroups(false);
+    setShowAllProfileFields(false);
   }, [selectedUser?.id]);
 
   useEffect(() => {
@@ -926,8 +951,6 @@ const addSourceByRef = async (refValue: string) => {
       setDbFollowersTotalPages(1);
       return;
     }
-    
-
     let cancelled = false;
     api
       .getSourceFollowers(selectedUser.id, {
@@ -948,1607 +971,2532 @@ const addSourceByRef = async (refValue: string) => {
         setDbFollowersTotal(0);
         setDbFollowersTotalPages(1);
       });
-
     return () => {
       cancelled = true;
     };
   }, [selectedUser, followerSearch, onlyUnfollowed, followerPage]);
-  
 
-  const openDetail = async (id: number) => {
-    resetCommentState();
-    setEngagement(null);
-    setLoadingEngagement(true);
+  // Aksiyonlar
+  const handleSetMode = (nextMode: SourceType) => {
+    if (nextMode === mode) return;
+    cancelTranslationRef.current = true;
+    setIsTranslating(false);
+    setMode(nextMode);
+    setColScope(nextMode);
+    setSourceId("");
+    setPage(1);
+    setSelectedPostId(null);
+    setSelectedPost(null);
+    toast(nextMode === "community" ? "Topluluk kapsamına geçildi." : "Kişi profilleri kapsamına geçildi.");
+  };
+
+  const handleToggleTranslate = () => {
+    if (isTranslating) {
+      cancelTranslationRef.current = true;
+      setIsTranslating(false);
+      setTranslateEnabled(false);
+      toast("Orijinal gönderi metinleri gösteriliyor.");
+      return;
+    }
+    setTranslateEnabled((prev) => {
+      const next = !prev;
+      toast(next ? "Gönderi içerikleri Türkçeye çevrildi." : "Orijinal gönderi metinleri gösteriliyor.");
+      return next;
+    });
+  };
+
+  const startLiveScrape = async () => {
+    if (overview?.is_running) {
+      toast("Devam eden bir toplama görevi zaten var.");
+      return;
+    }
+    const scopeParam: SourceType | undefined = colScope === "all" ? undefined : colScope;
     try {
-      const detail = await api.getPostDetail(id);
-      setSelectedPost(detail);
+      const hasDate = Boolean(colStartDate.trim());
+      const res = hasDate
+        ? await api.triggerScrape(scopeParam, {
+            start_date: colStartDate,
+            start_time: colStartTime || undefined,
+            end_date: colEndDate || undefined,
+            end_time: colEndTime || undefined,
+            export_dir: exportDir.trim() || undefined,
+          })
+        : await api.triggerScrape(scopeParam, {
+            limit: Math.min(1000, Math.max(1, Number(colLimit) || 100)),
+            export_dir: exportDir.trim() || undefined,
+          });
 
-      if (detail.comments_count > 0) {
-        void fetchCommentsPage(detail.id, 1);
-      } else {
-        setCommentsTotal(0);
-        setCommentsList([]);
-      }
-
-      if (translateEnabled && detail.text && translations[detail.id] === undefined) {
-        api
-          .translatePost(detail.id)
-          .then((res) =>
-            setTranslations((prev) => ({ ...prev, [detail.id]: res.translated_text }))
-          )
-          .catch(() => {});
-      }
-
-      const src = sources.find((s) => s.id === detail.source_id);
-      const ownerId =
-        detail.vk_owner_id ??
-        (src
-          ? src.source_type === "user"
-            ? Math.abs(src.vk_owner_id)
-            : -Math.abs(src.vk_owner_id)
-          : null);
-
-      if (ownerId !== null) {
-        const eng = await api.getPostEngagement(ownerId, detail.vk_post_id);
-        setEngagement(eng);
-      } else {
-        setEngagement({
-          likes_accessible: false,
-          likes_error: "Kaynak owner_id bulunamadı",
-          likes_total: detail.likes_count,
-          likers: [],
-          comments_accessible: false,
-          comments_error: "Kaynak owner_id bulunamadı",
-          comments_total: detail.comments_count,
-          comments: [],
-        });
-      }
+      appendLog(
+        "info",
+        `Toplama görevi başlatıldı (Run #${res.run_id}, kapsam=${colScope}, ${
+          hasDate ? `tarih=${colStartDate}..${colEndDate || colStartDate}` : `limit=${colLimit}`
+        })`
+      );
+      toast(`Canlı toplama görevi başlatıldı (Run #${res.run_id}).`);
+      await Promise.all([loadOverviewAndSources(), loadRuns()]);
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : "Gönderi detayı yüklenemedi.");
-    } finally {
-      setLoadingEngagement(false);
+      const msg = err instanceof Error ? err.message : "Toplama başlatılamadı.";
+      appendLog("warn", `Başlatma hatası: ${msg}`);
+      toast(msg, "danger");
     }
   };
 
-  const updateFilter = (setter: () => void) => {
-    setter();
-    setPage(1);
+  const stopLiveScrape = async () => {
+    if (!overview?.is_running) {
+      toast("Aktif bir toplama görevi yok.");
+      return;
+    }
+    try {
+      const targetRunId =
+        overview.last_run &&
+        (overview.last_run.status === "running" || overview.last_run.status === "queued")
+          ? overview.last_run.id
+          : null;
+      const res = await api.stopScrape({ runId: targetRunId, sourceType: mode });
+      appendLog("warn", "Durdurma sinyali gönderildi — görev güvenli biçimde sonlandırılıyor.");
+      toast(res.message || "Toplama görevi durduruldu.", "danger");
+      await Promise.all([loadOverviewAndSources(), loadRuns()]);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Toplama durdurulamadı.", "danger");
+    }
   };
 
-  const renderPreview = (postId: number, original: string | null) => {
-    if (!original) return "(Metin yok)";
-    if (!translateEnabled) return original;
-    const tr = translations[postId];
-    if (tr === undefined) return original;
-    return tr.length > 220 ? tr.slice(0, 220) + "…" : tr;
+  const setColPreset = (days: number) => {
+    if (days === 0) {
+      setColStartDate("");
+      setColEndDate("");
+      toast("Tarih sınırı kaldırıldı (limit modu aktif).");
+      return;
+    }
+    const end = new Date();
+    const start = new Date(end);
+    start.setDate(end.getDate() - days);
+    setColStartDate(start.toISOString().slice(0, 10));
+    setColEndDate(end.toISOString().slice(0, 10));
+    toast(`Son ${days} gün aralığı uygulandı.`);
   };
 
+  const addSourceByRef = async (refValue: string) => {
+    setAddingSource(true);
+    setSourceErr(null);
+    try {
+      const created = await api.createSource(refValue, mode, exportDir.trim() || undefined);
+      setSources((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+      setNewRef("");
+      setSuggestions([]);
+      setAddModalOpen(false);
+      appendLog("ok", `Yeni kaynak eklendi: ${created.title} (${created.screen_name || created.vk_owner_id})`);
+      toast(`"${created.title}" eklendi ve senkronizasyon kuyruğuna alındı.`, "success");
+      const ov = await api.getOverview(mode);
+      setOverview(ov);
+    } catch (err) {
+      setSourceErr(err instanceof Error ? err.message : "Kaynak eklenemedi.");
+    } finally {
+      setAddingSource(false);
+    }
+  };
+
+  const handleConfirmAddSource = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newRef.trim()) {
+      toast("Lütfen bir kaynak adresi veya ID girin.", "danger");
+      return;
+    }
+    await addSourceByRef(newRef.trim());
+  };
+
+  const handleToggleSource = async (s: Source) => {
+    try {
+      await api.toggleSource(s.id, !s.is_active);
+      await loadOverviewAndSources();
+      toast(`${s.title} ${!s.is_active ? "aktif" : "pasif"} yapıldı.`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Durum güncellenemedi.", "danger");
+    }
+  };
+
+  const handleSyncProfile = async (s: Source) => {
+    setSyncingProfileId(s.id);
+    toast(`${s.title} profil ve takipçileri güncelleniyor...`);
+    try {
+      const updated = await api.syncSourceProfile(s.id, exportDir.trim() || undefined);
+      setSources((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setSelectedUser((prev) => (prev && prev.id === updated.id ? updated : prev));
+      appendLog("ok", `Profil senkronize edildi: ${updated.title}`);
+      toast(`${updated.title} başarıyla senkronize edildi.`, "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Profil güncellenemedi.", "danger");
+    } finally {
+      setSyncingProfileId(null);
+    }
+  };
+
+  const handleDeleteSource = async (s: Source) => {
+    if (!window.confirm(`"${s.title}" kaynağını ve bağlı gönderilerini silmek istiyor musunuz?`)) return;
+    try {
+      await api.deleteSource(s.id);
+      if (selectedUser?.id === s.id) setSelectedUser(null);
+      await Promise.all([loadOverviewAndSources(), loadPosts()]);
+      toast(`"${s.title}" silindi.`, "danger");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Kaynak silinemedi.", "danger");
+    }
+  };
+
+  const runServerExport = async () => {
+    const dir = exportDir.trim();
+    if (!dir) {
+      toast("Lütfen önce hedef klasör (export_dir) girin.", "danger");
+      return;
+    }
+    setIsExportingJsonl(true);
+    try {
+      const res = await api.exportJsonl(dir);
+      appendLog(
+        "ok",
+        `JSONL dışa aktarım tamamlandı (${res.export_dir}): ${res.posts} gönderi, ${res.comments} yorum, ${res.followers} takipçi.`
+      );
+      toast(`Dışa aktarım tamamlandı: ${res.export_dir}`, "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "JSONL dışa aktarma başarısız.", "danger");
+    } finally {
+      setIsExportingJsonl(false);
+    }
+  };
+
+  // Yardımcı hesaplamalar
   const getSourcePostCount = (s: Source) => {
     if (typeof s.posts_count === "number") return s.posts_count;
     if (typeof s.profile_data?.posts_count === "number") return s.profile_data.posts_count;
-    if (posts && Number(sourceId) === s.id) return posts.total;
-    return null;
+    return 0;
   };
 
-  const getListEntries = <T,>(
-    block?: { items?: T[]; sample?: T[] } | null
-  ): T[] => {
+  const renderText = (postId: number, original: string | null) => {
+    if (!original) return "(Metin yok)";
+    if (!translateEnabled) return original;
+    return translations[postId] ?? original;
+  };
+
+  // 7 Günlük Trend Grafiği (gerçek gönderilerden)
+  const trendData = useMemo(() => {
+    const days: Array<{ key: string; day: string; posts: number; views: number }> = [];
+    const now = new Date();
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(now);
+      d.setDate(now.getDate() - i);
+      days.push({
+        key: d.toISOString().slice(0, 10),
+        day: d.toLocaleDateString("tr-TR", { day: "2-digit", month: "short" }),
+        posts: 0,
+        views: 0,
+      });
+    }
+    const map = new Map(days.map((d) => [d.key, d]));
+    for (const p of posts?.items || []) {
+      const bucket = map.get((p.published_at || "").slice(0, 10));
+      if (bucket) {
+        bucket.posts += 1;
+        bucket.views += p.views_count || 0;
+      }
+    }
+    return days;
+  }, [posts]);
+
+  const chart = useMemo(() => {
+    const W = 680;
+    const H = 215;
+    const padL = 34;
+    const padR = 16;
+    const padT = 18;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxVal = Math.max(4, ...trendData.map((d) => d.posts)) * 1.15;
+
+    const pts = trendData.map((d, i) => ({
+      ...d,
+      x: padL + (i / Math.max(1, trendData.length - 1)) * plotW,
+      y: padT + plotH - (d.posts / maxVal) * plotH,
+    }));
+
+    let line = `M${pts[0].x},${pts[0].y}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const cx = (pts[i].x + pts[i + 1].x) / 2;
+      line += ` C${cx},${pts[i].y} ${cx},${pts[i + 1].y} ${pts[i + 1].x},${pts[i + 1].y}`;
+    }
+    const area = `${line} L${pts[pts.length - 1].x},${padT + plotH} L${pts[0].x},${padT + plotH} Z`;
+    return { W, H, padL, padR, padT, plotH, maxVal, pts, line, area };
+  }, [trendData]);
+
+  // Canlı İlerleme Dock verisi
+  const activeProgressList = useMemo(
+    () => Object.values(progressMap).filter((p) => visibleSources.some((s) => s.id === p.source_id)),
+    [progressMap, visibleSources]
+  );
+
+  const dockAvgPct = useMemo(() => {
+    if (!activeProgressList.length) return 0;
+    return Math.round(activeProgressList.reduce((a, b) => a + (b.percent || 0), 0) / activeProgressList.length);
+  }, [activeProgressList]);
+
+  const dockDonePosts = activeProgressList.reduce((a, b) => a + (b.fetched || 0), 0);
+  const dockTargetPosts = activeProgressList.reduce((a, b) => a + (b.target || 0), 0);
+
+  // Canlı Olay Akışı (Dashboard sağ panel)
+  const timelineEvents = useMemo(() => {
+    const list: Array<{ tone: "success" | "accent" | "warning" | "danger" | "purple"; title: string; sub: string }> = [];
+    for (const run of scrapeRuns.slice(0, 3)) {
+      const isErr = run.status === "failed" || Boolean(run.error_summary);
+      list.push({
+        tone: isErr ? "danger" : run.status === "partial" ? "warning" : "success",
+        title: `Run #${run.id} — ${STATUS_LABELS[run.status] || run.status}`,
+        sub: `+${run.added_count} yeni gönderi, ${run.updated_count} güncelleme • ${fmtDate(run.started_at)}`,
+      });
+    }
+    const paused = visibleSources.find((s) => !s.is_active);
+    if (paused && list.length < 4) {
+      list.push({
+        tone: "warning",
+        title: `${paused.title} pasif durumda`,
+        sub: "Tarama kapsamı dışında bırakıldı",
+      });
+    }
+    const closedUser = users.find((u) => u.is_closed);
+    if (mode === "user" && closedUser && list.length < 4) {
+      list.push({
+        tone: "warning",
+        title: "Kapalı profil kısıtı kaydedildi",
+        sub: `${closedUser.title} — yalnızca açık meta veriler korundu`,
+      });
+    }
+    if (translateEnabled && list.length < 4) {
+      list.push({
+        tone: "purple",
+        title: "TR Çeviri önbelleği aktif",
+        sub: `${Object.keys(translations).length} gönderi çevrildi`,
+      });
+    }
+    return list.slice(0, 4);
+  }, [scrapeRuns, visibleSources, users, mode, translateEnabled, translations]);
+
+  // JSONL Studio satır & önizleme verileri
+  const exportMeta = useMemo(() => {
+    const totalPostsCount = overview?.total_posts ?? posts?.total ?? 0;
+    return [
+      { k: "communities" as ExportKey, label: "Topluluklar", file: "communities.jsonl", rows: communities.length, kb: Math.max(1, communities.length * 4) },
+      { k: "users" as ExportKey, label: "Kişi Profilleri", file: "users.jsonl", rows: users.length, kb: Math.max(1, users.length * 10) },
+      { k: "posts" as ExportKey, label: "Gönderiler", file: "posts.jsonl", rows: totalPostsCount, kb: Math.max(2, totalPostsCount * 2) },
+      { k: "comments" as ExportKey, label: "Yorumlar & Yanıtlar", file: "comments.jsonl", rows: commentsTotal ?? 0, kb: Math.max(1, (commentsTotal ?? 0) * 1) },
+      { k: "followers" as ExportKey, label: "Takipçi Geçmişi", file: "followers.jsonl", rows: dbFollowersTotal, kb: Math.max(1, Math.round(dbFollowersTotal * 0.4)) },
+    ];
+  }, [communities.length, users.length, overview?.total_posts, posts?.total, commentsTotal, dbFollowersTotal]);
+
+  const exportTotals = useMemo(() => {
+    let rows = 0;
+    let kb = 0;
+    for (const m of exportMeta) {
+      if (exportChecks[m.k]) {
+        rows += m.rows;
+        kb += m.kb;
+      }
+    }
+    return { rows, mb: (kb / 1024).toFixed(2) };
+  }, [exportMeta, exportChecks]);
+
+  const jsonlPreviewText = useMemo(() => {
+    if (jsonlTab === "posts") {
+      const sample = (posts?.items || []).slice(0, 2);
+      if (sample.length) {
+        return sample
+          .map((p) =>
+            JSON.stringify({
+              vk_post_id: p.vk_post_id,
+              source: p.source_title,
+              published_at: p.published_at,
+              likes: p.likes_count,
+              comments: p.comments_count,
+              views: p.views_count,
+              text: (p.text_preview || "").slice(0, 90),
+            })
+          )
+          .join("\n");
+      }
+      return '{"vk_post_id":849201,"source":"gazeta","published_at":"2026-12-09T10:45:00Z","likes":412,"comments":28,"views":28400,"text":"..."}';
+    }
+    if (jsonlTab === "users") {
+      const sample = users.slice(0, 2);
+      if (sample.length) {
+        return sample
+          .map((u) =>
+            JSON.stringify({
+              vk_owner_id: u.vk_owner_id,
+              screen_name: u.screen_name,
+              title: u.title,
+              is_closed: u.is_closed,
+              followers_count: u.profile_data?.followers_count ?? null,
+              city: u.profile_data?.city ?? null,
+            })
+          )
+          .join("\n");
+      }
+      return '{"vk_owner_id":1,"screen_name":"durov","title":"Павел Дуров","is_closed":false,"followers_count":5842100,"city":"Dubai"}';
+    }
+    if (jsonlTab === "comments") {
+      const sample = commentsList.slice(0, 2);
+      if (sample.length) {
+        return sample
+          .map((c) =>
+            JSON.stringify({
+              vk_comment_id: c.vk_comment_id,
+              parent_vk_comment_id: c.parent_vk_comment_id ?? null,
+              author: c.author_name,
+              likes: c.likes_count,
+              text: (c.text || "").slice(0, 90),
+            })
+          )
+          .join("\n");
+      }
+      return '{"vk_comment_id":51042,"post_id":849201,"author":"...","likes":19,"thread_count":1,"text":"..."}';
+    }
+    const sample = dbFollowers.slice(0, 2);
+    if (sample.length) {
+      return sample
+        .map((f) =>
+          JSON.stringify({
+            vk_user_id: f.id,
+            full_name: f.name || `id${f.id}`,
+            is_following: f.is_following !== false,
+            unfollowed_at: f.unfollowed_at ?? null,
+          })
+        )
+        .join("\n");
+    }
+    return '{"source_id":4,"vk_user_id":4829104,"full_name":"...","is_following":false,"unfollowed_at":"2026-12-08T19:12:00Z"}';
+  }, [jsonlTab, posts, users, commentsList, dbFollowers]);
+
+  // Komut paleti (proposal ile birebir)
+  const commands = useMemo(
+    () => [
+      { label: "Genel Bakış (Bento Dashboard)", kbd: "G D", fn: () => setView("dashboard") },
+      { label: "Gönderi Gezgini (Split-Pane)", kbd: "G E", fn: () => setView("explorer") },
+      { label: "Kaynaklar & Profiller", kbd: "G S", fn: () => setView("sources") },
+      { label: "Toplama Stüdyosu (Tarih-Saat & Konsol)", kbd: "G C", fn: () => setView("collector") },
+      { label: "JSONL Dışa Aktarım Stüdyosu", kbd: "G X", fn: () => setView("export") },
+      { label: "Topluluk / Kişi Modu Değiştir", kbd: "M", fn: () => handleSetMode(mode === "community" ? "user" : "community") },
+      { label: "Türkçe İçerik Çevirisini Aç / Kapat", kbd: "T", fn: handleToggleTranslate },
+      { label: "Canlı Veri Toplamayı Başlat", kbd: "R", fn: () => void startLiveScrape() },
+      { label: "Açık / Koyu Tema Değiştir", kbd: "L", fn: () => setTheme((t) => (t === "dark" ? "light" : "dark")) },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mode, translateEnabled, isTranslating, overview?.is_running]
+  );
+
+  const filteredCommands = commands.filter(
+    (c) => !cmdQuery.trim() || c.label.toLowerCase().includes(cmdQuery.trim().toLowerCase())
+  );
+
+  // Kişi Dossier türetilmiş verileri
+  const userProfile = selectedUser?.profile_data ?? null;
+  const userExtras = userProfile?.extras ?? null;
+  const getListEntries = <T,>(block?: { items?: T[]; sample?: T[] } | null): T[] => {
     if (!block) return [];
     if (Array.isArray(block.items) && block.items.length > 0) return block.items;
     if (Array.isArray(block.sample) && block.sample.length > 0) return block.sample;
     return [];
   };
-
-  const renderExtraStatus = (
-    block?: { accessible?: boolean; error?: string | null; total?: number | null; count?: number | null } | null
-  ) => {
-    if (!block) return "Erişilemez / Veri yok";
-    if (block.error) return `Hata: ${block.error}`;
-    if (block.accessible === false) return "Erişime kapalı";
-    const num = block.total ?? block.count ?? null;
-    return `Erişilebilir (${fmtNumber(num, "0")})`;
-  };
-  const handleStopScrape = async () => {
-    setBanner(null);
-    try {
-      const targetRunId =
-        overview?.last_run &&
-        (overview.last_run.status === "running" || overview.last_run.status === "queued")
-          ? overview.last_run.id
-          : null;
-      const res = await api.stopScrape({
-        runId: targetRunId,
-        sourceType: activeTab,
-      });
-      setBanner(res.message);
-      await loadOverviewAndSources();
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : "Toplama durdurulamadı.");
-    }
-  };
-  const userProfile = selectedUser?.profile_data ?? null;
-  const userExtras = userProfile?.extras ?? null;
   const photoEntries: PhotoEntry[] = getListEntries(userExtras?.photos);
   const videoEntries: VideoEntry[] = getListEntries(userExtras?.videos);
   const subGroupEntries: SubscriptionGroupEntry[] =
     userExtras?.subscriptions?.groups_items?.length
       ? userExtras.subscriptions.groups_items
       : userExtras?.subscriptions?.groups_sample || [];
-  
+
+  const viewTitles: Record<WorkspaceView, string> = {
+    dashboard: "Genel Bakış",
+    explorer: "Gönderi Gezgini",
+    sources: mode === "community" ? "Topluluklar" : "Kişi Profilleri",
+    collector: "Toplama Stüdyosu",
+    export: "JSONL Dışa Aktarım",
+  };
+
+  const totalViews = (posts?.items || []).reduce((a, b) => a + (b.views_count || 0), 0);
+  const anyOverlayOpen = Boolean(selectedUser || addModalOpen || cmdOpen);
+
   return (
-    <div className="container">
-      <header className="header-modern">
-        {/* 1. Satır: Başlık ve Global Araçlar (Tema / Çeviri) */}
-        <div className="header-top">
-          <div className="header-brand">
-            <h1>VK Veri Toplama Paneli</h1>
-            <p className="muted">VK toplulukları ve kişi profillerini toplama ve inceleme</p>
+    <div className="shell">
+      {/* SIDEBAR */}
+      <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
+        <div className="brand">
+          <div className="brand-mark">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="9" opacity=".35" />
+              <path d="M12 3a9 9 0 0 1 9 9" />
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 12 18.5 5.5" />
+            </svg>
           </div>
-
-          <div className="header-utilities">
-            <button
-              type="button"
-              className={`util-btn ${translateEnabled ? "util-btn-active" : ""}`}
-              onClick={handleToggleTranslateSwitch}
-              title={translateEnabled ? "Türkçe çeviriyi kapat" : "Türkçe çeviriyi aç"}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="m5 8 6 6" />
-                <path d="m4 14 6-6 2-3" />
-                <path d="M2 5h12" />
-                <path d="M7 2h1" />
-                <path d="m22 22-5-10-5 10" />
-                <path d="M14 18h6" />
-              </svg>
-              <span>
-                {isTranslating
-                  ? "Çevriliyor..."
-                  : translateEnabled
-                  ? "TR Çeviri: Açık"
-                  : "TR Çeviri"}
-              </span>
-            </button>
-
-            {isTranslating && (
-              <button
-                type="button"
-                className="util-btn btn-danger"
-                onClick={handleCancelTranslation}
-                title="Çeviriyi İptal Et"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
-                <span>İptal</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="util-btn icon-only"
-              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-              title={theme === "dark" ? "Açık Temaya Geç" : "Koyu Temaya Geç"}
-              aria-label={theme === "dark" ? "Açık Tema" : "Koyu Tema"}
-            >
-              {theme === "dark" ? (
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2" />
-                  <path d="M12 20v2" />
-                  <path d="m4.93 4.93 1.41 1.41" />
-                  <path d="m17.66 17.66 1.41 1.41" />
-                  <path d="M2 12h2" />
-                  <path d="M20 12h2" />
-                  <path d="m6.34 17.66-1.41 1.41" />
-                  <path d="m19.07 4.93-1.41 1.41" />
-                </svg>
-              ) : (
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-                </svg>
-              )}
-            </button>
+          <div>
+            <div className="brand-name">
+              VK Pulse <span className="brand-tag">STUDIO</span>
+            </div>
+            <span className="brand-sub">OSINT & Veri Toplama Paneli</span>
           </div>
         </div>
 
-        {/* 2. Satır: Toplama Kontrol Çubuğu */}
-        {activeView === "sources" && (
-          <div className="scrape-toolbar">
-            <div className="scrape-controls">
-              {/* Mod Seçici (Segmented Control) */}
-              <div className="mode-pill" role="group" aria-label="Toplama modu">
-                <button
-                  type="button"
-                  className={`mode-pill-btn ${scrapeMode === "date" ? "active" : ""}`}
-                  disabled={overview?.is_running}
-                  onClick={() => setScrapeMode("date")}
-                >
-                  Tarihe Göre Çek
-                </button>
-                <button
-                  type="button"
-                  className={`mode-pill-btn ${scrapeMode === "count" ? "active" : ""}`}
-                  disabled={overview?.is_running}
-                  onClick={() => setScrapeMode("count")}
-                >
-                  Sayıya Göre Çek
-                </button>                
-              </div>
-
-              <div className="toolbar-divider" />
-
-              {/* Seçili Moda Göre Inputlar */}
-              {scrapeMode === "count" ? (
-                <label className="count-input-group">
-                  <span className="muted">Son</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={1000}
-                    value={postLimit}
-                    disabled={overview?.is_running}
-                    onChange={(e) => setPostLimit(Number(e.target.value))}
-                    className="toolbar-input count-input"
-                  />
-                  <span className="muted">gönderi</span>
-                </label>
-              ) : (
-                <div className="date-range-group">
-                  <div className="datetime-pair">
-                    <span className="dt-label">Başlangıç</span>
-                    <input
-                      type="date"
-                      title="Başlangıç tarihi (tek gün için sadece bunu girin)"
-                      value={scrapeStartDate}
-                      disabled={overview?.is_running}
-                      onChange={(e) => setScrapeStartDate(e.target.value)}
-                      className="toolbar-input"
-                    />
-                    <input
-                      type="time"
-                      title="Başlangıç saati (opsiyonel)"
-                      value={scrapeStartTime}
-                      disabled={overview?.is_running}
-                      onChange={(e) => setScrapeStartTime(e.target.value)}
-                      className="toolbar-input time-input"
-                    />
-                  </div>
-
-                  <span className="dt-sep">→</span>
-
-                  <div className="datetime-pair">
-                    <span className="dt-label">Bitiş</span>
-                    <input
-                      type="date"
-                      title="Bitiş tarihi (boş bırakılırsa sadece başlangıç günü çekilir)"
-                      value={scrapeEndDate}
-                      disabled={overview?.is_running}
-                      onChange={(e) => setScrapeEndDate(e.target.value)}
-                      className="toolbar-input"
-                    />
-                    <input
-                      type="time"
-                      title="Bitiş saati (opsiyonel)"
-                      value={scrapeEndTime}
-                      disabled={overview?.is_running}
-                      onChange={(e) => setScrapeEndTime(e.target.value)}
-                      className="toolbar-input time-input"
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-            {/* JSONL Klasör Yolu ve DB Dışa Aktarma Satırı */}
-            <div className="export-bar">
-              <div className="export-input-wrap">
-                <svg
-                  className="export-icon"
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+        <div className="sb-scroll">
+          <div className="sb-block">
+            <div className="sb-title">Hedef Kapsamı</div>
+            <div className="mode-pill-switch">
+              <button
+                type="button"
+                className={`mode-opt ${mode === "community" ? "active" : ""}`}
+                onClick={() => handleSetMode("community")}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
                 </svg>
-                <span className="dt-label">JSONL Klasör Yolu:</span>
-                <input
-                  type="text"
-                  className="toolbar-input export-path-input"
-                  placeholder="Opsiyonel kayıt dizini (örn: /home/Desktop/vk_exports)"
-                  title="Dolu bırakılırsa çekilen tüm kaynak, profil, gönderi ve yorumlar bu klasöre .jsonl olarak yazılır"
-                  value={exportDir}
-                  onChange={(e) => setExportDir(e.target.value)}
-                />
-                {exportDir && (
-                  <button
-                    type="button"
-                    className="clear-path-btn"
-                    onClick={() => setExportDir("")}
-                    title="Yolu temizle"
-                    aria-label="JSONL klasör yolunu temizle"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
+                Topluluklar
+              </button>
+              <button
+                type="button"
+                className={`mode-opt ${mode === "user" ? "active" : ""}`}
+                onClick={() => handleSetMode("user")}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+                  <circle cx="12" cy="7" r="4" />
+                </svg>
+                Kişiler
+              </button>
+            </div>
+          </div>
+
+          <div className="sb-block">
+            <div className="sb-title">Çalışma Alanı</div>
+            <nav className="nav">
+              <button
+                type="button"
+                className={`nav-btn ${view === "dashboard" ? "active" : ""}`}
+                onClick={() => { setView("dashboard"); setSidebarOpen(false); }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <rect x="3" y="3" width="7" height="9" rx="1.5" />
+                  <rect x="14" y="3" width="7" height="5" rx="1.5" />
+                  <rect x="14" y="12" width="7" height="9" rx="1.5" />
+                  <rect x="3" y="16" width="7" height="5" rx="1.5" />
+                </svg>
+                Genel Bakış
+              </button>
 
               <button
                 type="button"
-                className="util-btn export-db-btn"
-                onClick={handleExportJsonl}
-                disabled={isExportingJsonl || !exportDir.trim()}
-                title="Veritabanındaki tüm topluluk, kişi, takipçi, gönderi ve yorumları belirtilen klasöre .jsonl olarak aktar"
+                className={`nav-btn ${view === "explorer" ? "active" : ""}`}
+                onClick={() => { setView("explorer"); setSidebarOpen(false); }}
               >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <path d="M4 6h16M4 12h10M4 18h14" />
+                </svg>
+                Gönderi Gezgini
+                <span className="nav-badge">{fmt(posts?.total ?? overview?.total_posts ?? 0)}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`nav-btn ${view === "sources" ? "active" : ""}`}
+                onClick={() => { setView("sources"); setSidebarOpen(false); }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <ellipse cx="12" cy="5" rx="9" ry="3" />
+                  <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+                  <path d="M3 12a9 3 0 0 0 18 0" />
+                </svg>
+                <span>{mode === "community" ? "Topluluklar" : "Kişi Profilleri"}</span>
+                <span className="nav-badge">{visibleSources.length}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`nav-btn ${view === "collector" ? "active" : ""}`}
+                onClick={() => { setView("collector"); setSidebarOpen(false); }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                </svg>
+                Toplama Stüdyosu
+                <span className="nav-badge">{overview?.is_running ? "Aktif" : "Hazır"}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`nav-btn ${view === "export" ? "active" : ""}`}
+                onClick={() => { setView("export"); setSidebarOpen(false); }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                   <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" x2="12" y1="15" y2="3" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
                 </svg>
-                <span>
-                  {isExportingJsonl ? "Aktarılıyor..." : "DB'yi Dışa Aktar"}
-                </span>
+                JSONL Dışa Aktarım
               </button>
-            </div>
-
-            {/* Sağ Aksiyon Butonları */}
-            <div className="scrape-actions">
-              <button
-                type="button"
-                className="btn-primary action-btn"
-                onClick={handleTriggerScrape}
-                disabled={overview?.is_running}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                  <polygon points="6 3 20 12 6 21 6 3" />
-                </svg>
-                <span>
-                  {overview?.is_running
-                    ? "Toplanıyor..."
-                    : activeTab === "community"
-                    ? "Toplulukları Topla"
-                    : "Kişileri Topla"}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="btn-danger action-btn"
-                disabled={!overview?.is_running}
-                onClick={handleStopScrape}
-                title="Toplamayı Durdur"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <rect x="4" y="4" width="16" height="16" rx="2" />
-                </svg>
-                <span>Durdur</span>
-              </button>
-            </div>
+            </nav>
           </div>
-        )}
-      </header>
 
-      {/* Topluluk / Kişi Toggle */}
-      <nav className="mode-toggle" aria-label="Kaynak türü seçimi">
-        <button
-          className={`toggle-btn ${activeView === "sources" && activeTab === "community" ? "active" : ""}`}
-          onClick={() => handleSwitchTab("community")}
-        >
-          Topluluklar ({communities.length})
-        </button>
-        <button
-          className={`toggle-btn ${activeView === "sources" && activeTab === "user" ? "active" : ""}`}
-          onClick={() => handleSwitchTab("user")}
-        >
-          Kişiler ({users.length})
-        </button>
-        <button
-          className={`toggle-btn ${activeView === "errors" ? "active" : ""}`}
-          onClick={() => setActiveView("errors")}
-        >
-          Son Hatalar
-        </button>
-      </nav>
-
-      {banner && <div className="banner">{banner}</div>}
-
-      {activeView === "errors" ? (
-        <section className="panel scrape-errors-panel">
-          <div className="errors-heading">
-            <div>
-              <h2>Son 20 Hata</h2>
-              <p className="muted">Hata içeren son toplama işlemleri</p>
-            </div>
-            <button type="button" onClick={loadScrapeErrors} disabled={loadingScrapeRuns}>
-              {loadingScrapeRuns ? "Yükleniyor..." : "Yenile"}
-            </button>
-          </div>
-          {scrapeRunsError && <div className="error-box">{scrapeRunsError}</div>}
-          {loadingScrapeRuns && scrapeRuns.length === 0 ? (
-            <p className="muted">Hata geçmişi yükleniyor...</p>
-          ) : scrapeRuns.length === 0 ? (
-            <div className="empty-state">Henüz kayıtlı bir toplama hatası yok.</div>
-          ) : (
-            <div className="scrape-error-list">
-              {scrapeRuns.map((run) => (
-                <article className="scrape-error-item" key={run.id}>
-                  <div className="scrape-error-meta">
-                    <strong>Çalışma #{run.id}</strong>
-                    <span className={`run-status status-${run.status}`}>{STATUS_LABELS[run.status] || run.status}</span>
-                    <span className="muted">{fmtDate(run.started_at)}</span>
-                  </div>
-                  <div className="muted scrape-error-counts">+{run.added_count} yeni / {run.updated_count} güncel</div>
-                  <button
-                    type="button"
-                    className="friendly-error-toggle"
-                    aria-expanded={expandedErrorRunId === run.id}
-                    onClick={() => setExpandedErrorRunId((current) => current === run.id ? null : run.id)}
-                  >
-                    <span className="friendly-error-label">Hata: {getFriendlyErrorMessage(run.error_summary, run.status)}</span>
-                    <span className="friendly-error-action">{expandedErrorRunId === run.id ? "Ayrıntıyı gizle ▲" : "Ham hata ayrıntısını göster ▼"}</span>
-                  </button>
-                  {expandedErrorRunId === run.id && (
-                    <div className="raw-error-details">
-                      <strong>Orijinal hata mesajı</strong>
-                      <pre>{run.error_summary || "Sunucudan ham hata ayrıntısı gelmedi."}</pre>
-                    </div>
-                  )}
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
-      ) : (
-      <>
-      {/* Genel Bakış */}
-      <section className="cards">
-        <div className="card">
-          <span className="label">
-            {activeTab === "community"
-              ? "Topluluklar (Aktif / Toplam)"
-              : "Kişiler (Aktif / Toplam)"}
-          </span>
-          <strong>
-            {overview ? `${overview.active_sources} / ${overview.total_sources}` : "—"}
-          </strong>
-        </div>
-        <div className="card">
-          <span className="label">
-            {activeTab === "community" ? "Topluluk Gönderileri" : "Kişi Gönderileri"}
-          </span>
-          <strong>{overview?.total_posts ?? "—"}</strong>
-        </div>
-        <div className="card">
-          <span className="label">Son Çalışma</span>
-          <strong>
-            {overview?.last_run
-              ? STATUS_LABELS[overview.last_run.status] || overview.last_run.status
-              : "Henüz yok"}
-          </strong>
-          <small className="muted">{fmtDate(overview?.last_run?.started_at)}</small>
-        </div>
-        <div className="card">
-          <span className="label">Son Tarama Özeti</span>
-          <strong>
-            {overview?.last_run
-              ? `+${overview.last_run.added_count} yeni / ${overview.last_run.updated_count} güncel`
-              : "—"}
-          </strong>
-        </div>
-      </section>
-
-      {overview?.last_run?.error_summary && (
-        <div className="error-box">
-          <strong>Son Çalışma Hataları:</strong>
-          <pre>{overview.last_run.error_summary}</pre>
-        </div>
-      )}
-
-      {/* Kaynak Yönetimi */}
-      <section className="panel">
-        <h2>
-          {activeTab === "community" ? "Topluluk Yönetimi" : "Kişi Yönetimi"} (
-          {visibleSources.length})
-        </h2>
-        <div className="search-wrap">
-          <form className="source-form" onSubmit={handleAddSource}>
-            <input
-              type="text"
-              placeholder={
-                activeTab === "community"
-                  ? "Topluluk adı yazarak ara (örn: gazeta) veya VK URL'si yapıştır..."
-                  : "VK profil URL'si, kullanıcı adı veya ID (örn: durov, id1, https://vk.com/durov)"
-              }
-              value={newRef}
-              onChange={(e) => setNewRef(e.target.value)}
-            />
-            <button type="submit" disabled={isAddingCurrentTab}>
-              {isAddingCurrentTab
-                ? "Ekleniyor..."
-                : activeTab === "community"
-                ? "Topluluk Ekle"
-                : "Kişi Ekle"}
-            </button>
-          </form>
-
-          {activeTab === "community" && (searchingVk || suggestions.length > 0) && (
-            <div className="autocomplete-list">
-              {searchingVk && <div className="autocomplete-empty">VK'da aranıyor...</div>}
-              {!searchingVk &&
-                suggestions.map((item) => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    className="autocomplete-item"
-                    onClick={() => addSourceByRef(item.url)}
-                    disabled={isAddingCurrentTab}
-                  >
-                    <div className="source-info">
-                      {item.photo && <img src={item.photo} alt={item.name} className="avatar-sm" />}
-                      <div style={{ textAlign: "left" }}>
-                        <strong>
-                          {item.name} {item.is_verified ? "✓" : ""}
-                        </strong>
-                        <div className="muted">
-                          {item.screen_name ? `@${item.screen_name}` : `club${item.id}`}
-                          {item.members_count != null
-                            ? ` · ${item.members_count.toLocaleString("tr-TR")} üye`
-                            : ""}
-                          {item.activity ? ` · ${item.activity}` : ""}
-                        </div>
-                      </div>
-                    </div>
-                    <span className="add-pill">+ Ekle</span>
-                  </button>
-                ))}
-            </div>
-          )}
-        </div>
-
-        {activeTab === "user" && (
-          <p className="muted" style={{ marginBottom: "0.75rem" }}>
-            Not: VK anonim erişimde isimle kişi aramasına izin vermediği için kişi profili URL,
-            kullanıcı adı (screen name) veya ID ile eklenir.
-          </p>
-        )}
-        {sourceErr && <p className="error-text">{sourceErr}</p>}
-
-        <div className="source-list">
-          {visibleSources.map((s) => {
-            const srcPostCount = getSourcePostCount(s);
-            return (
-              <div key={s.id} className="source-item">
-                <div className="source-info">
-                  {activeTab === "user" && s.profile_data?.photo && (
-                    <img src={s.profile_data.photo} alt={s.title} className="avatar" />
-                  )}
-                  <div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-                      <strong>
-                        {s.title} {s.profile_data?.is_verified ? "✓" : ""}
-                      </strong>
-                      <a href={s.url} target="_blank" rel="noopener noreferrer">
-                        ({s.screen_name || (activeTab === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)})
-                      </a>
-                      <span
-                        className={`source-status ${
-                          s.is_active ? "source-status-active" : "source-status-passive"
-                        }`}
-                      >
-                        {s.is_active ? "Aktif" : "Pasif"}
-                      </span>
-                    </div>
-
-                    <div className="source-meta">
-                      {srcPostCount !== null && (
-                        <span className="meta-chip">{srcPostCount} gönderi</span>
-                      )}
-                      {(s.sync_status === "pending" || s.sync_status === "processing") && (
-                        <span className="meta-chip">Profil ve takipçiler çekiliyor...</span>
-                      )}
-                      {s.sync_status === "failed" && (
-                        <span className="meta-chip error-text">
-                          Senkron hatası{s.sync_error ? `: ${s.sync_error}` : ""}
-                        </span>
-                      )}
-                      {activeTab === "user" && (
-                        <>
-                          <span
-                            className={`meta-chip ${
-                              s.profile_data?.is_online ? "badge-online" : "badge-offline"
-                            }`}
-                          >
-                            {s.profile_data?.is_online ? "Çevrimiçi" : "Çevrimdışı"}
-                          </span>
-                          <span className="meta-chip">
-                            {s.is_closed ? "Kapalı Profil" : "Açık Profil"}
-                          </span>
-                          {s.profile_data?.sex && (
-                            <span className="meta-chip">{s.profile_data.sex}</span>
-                          )}
-                          {s.profile_data?.city && (
-                            <span className="meta-chip">{s.profile_data.city}</span>
-                          )}
-                          {s.profile_data?.followers_count != null && (
-                            <span className="meta-chip">
-                              {s.profile_data.followers_count.toLocaleString("tr-TR")} takipçi
-                            </span>
-                          )}
-                        </>
-                      )}
-                      
-                    </div>
-                    {progressMap[s.id] && (
-                      <div className="source-progress">
-                        <div className="source-progress-header">
-                          <span>{PROGRESS_STATUS_LABELS[progressMap[s.id].status]}</span>
-                          <span>
-                            {progressMap[s.id].target != null
-                              ? `${progressMap[s.id].fetched} / ${progressMap[s.id].target} (${progressMap[s.id].percent}%)`
-                              : `${progressMap[s.id].fetched} gönderi çekildi`}
-                            {progressMap[s.id].added > 0 ? ` · +${progressMap[s.id].added} yeni` : ""}
-                          </span>
-                        </div>
-                        <div className="source-progress-track">
-                          <div
-                            className={`source-progress-fill source-progress-${progressMap[s.id].status}`}
-                            style={{ width: `${progressMap[s.id].percent}%` }}
-                          />
-                        </div>
-                        {progressMap[s.id].error && (
-                          <div className="source-progress-error">
-                            {progressMap[s.id].error}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="source-actions">
-                  {activeTab === "user" && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={syncingProfileId === s.id}
-                        onClick={() => handleSyncProfile(s)}
-                      >
-                        {syncingProfileId === s.id ? "Güncelleniyor..." : "Profili Güncelle"}
-                      </button>
-                      <button onClick={() => setSelectedUser(s)}>
-                        Profil & Ek Veriler
-                      </button>
-                    </>
-                  )}
-                  <button onClick={() => handleToggleSource(s)}>
-                    {s.is_active ? "Pasif Et" : "Aktif Et"}
-                  </button>
-                  <button className="btn-danger" onClick={() => handleDeleteSource(s.id)}>
-                    Sil
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-          {visibleSources.length === 0 && (
-            <p className="muted">
-              {activeTab === "community"
-                ? "Henüz tanımlı topluluk yok."
-                : "Henüz tanımlı kişi yok."}
-            </p>
-          )}
-        </div>
-      </section>
-
-      {/* Gönderi Listesi */}
-      <section className="panel">
-        <h2>
-          {activeTab === "community" ? "Topluluk Gönderileri" : "Kişi Gönderileri"} (
-          {posts?.total ?? 0})
-        </h2>
-        <div className="filters">
-          <input
-            type="search"
-            placeholder="Gönderi metninde ara..."
-            value={q}
-            onChange={(e) => updateFilter(() => setQ(e.target.value))}
-          />
-          <select
-            value={sourceId}
-            onChange={(e) => updateFilter(() => setSourceId(e.target.value))}
-          >
-            <option value="">
-              {activeTab === "community" ? "Tüm Topluluklar" : "Tüm Kişiler"}
-            </option>
-            {visibleSources.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.title}
-              </option>
-            ))}
-          </select>
-          <input
-            type="date"
-            value={dateFrom}
-            onChange={(e) => updateFilter(() => setDateFrom(e.target.value))}
-          />
-          <input
-            type="date"
-            value={dateTo}
-            onChange={(e) => updateFilter(() => setDateTo(e.target.value))}
-          />
-          <select
-            value={sort}
-            onChange={(e) => updateFilter(() => setSort(e.target.value as "desc" | "asc"))}
-          >
-            <option value="desc">En yeni önce</option>
-            <option value="asc">En eski önce</option>
-          </select>
-        </div>
-
-        <div className="post-list">
-          {posts?.items.map((p) => (
-            <article key={p.id} className="post-card">
-              <div className="post-meta">
-                <strong>{p.source_title}</strong>
-                <span className="muted">{fmtDate(p.published_at)}</span>
-              </div>
-              <p className="post-text">{renderPreview(p.id, p.text_preview)}</p>
-              <div className="post-footer">
-                <span className="stats">
-                  Beğeni: {p.likes_count} · Yorum: {p.comments_count} · Paylaşım: {p.reposts_count}
-                  {p.views_count !== null ? ` · Görüntülenme: ${p.views_count}` : ""}
-                </span>
-                <div className="post-actions">
-                  <button onClick={() => openDetail(p.id)}>Detay</button>
-                  <a href={p.url} target="_blank" rel="noopener noreferrer">
-                    VK'da Aç ↗
-                  </a>
-                </div>
-              </div>
-            </article>
-          ))}
-          {posts && posts.items.length === 0 && (
-            <p className="muted">
-              {activeTab === "user"
-                ? "Henüz kişi gönderisi yok. Açık profillerin gönderilerini çekmek için yukarıdaki 'Aktif Kişileri Topla' butonuna basın."
-                : "Filtrelere uygun gönderi bulunamadı."}
-            </p>
-          )}
-        </div>
-
-        {posts && posts.total_pages > 1 && (
-          <div className="pagination">
-            <button disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-              Önceki
-            </button>
-            <span>
-              Sayfa {page} / {posts.total_pages}
-            </span>
-            <button disabled={page >= posts.total_pages} onClick={() => setPage((p) => p + 1)}>
-              Sonraki
-            </button>
-          </div>
-        )}
-      </section>
-
-      {/* Gönderi Detay Modalı */}
-      {selectedPost && (
-        <div className="modal-backdrop" onClick={() => setSelectedPost(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>{selectedPost.source_title}</h3>
-              <button onClick={() => setSelectedPost(null)}>Kapat</button>
-            </div>
-            <p className="muted">
-              Yayın: {fmtDate(selectedPost.published_at)} · İlk görülme:{" "}
-              {fmtDate(selectedPost.first_seen_at)} · Son görülme:{" "}
-              {fmtDate(selectedPost.last_seen_at)}
-            </p>
-            <div className="modal-text">
-              {translateEnabled && translations[selectedPost.id]
-                ? translations[selectedPost.id]
-                : selectedPost.text || "(Metin yok)"}
-            </div>
-            <p className="stats">
-              Beğeni: {selectedPost.likes_count} · Yorum: {selectedPost.comments_count} · Paylaşım:{" "}
-              {selectedPost.reposts_count}
-              {selectedPost.views_count !== null
-                ? ` · Görüntülenme: ${selectedPost.views_count}`
-                : ""}
-            </p>
-
-            {selectedPost.attachments && selectedPost.attachments.length > 0 && (
-              <div className="attachments">
-                <strong>Ekler:</strong>
-                {selectedPost.attachments.map((att, idx) => (
-                  <div key={idx} className="attachment-item">
-                    {att.type === "photo" && att.url ? (
-                      <img src={att.url} alt="Gönderi eki" />
-                    ) : att.url ? (
-                      <a href={att.url} target="_blank" rel="noopener noreferrer">
-                        [{att.type}] {att.title || att.url}
-                      </a>
-                    ) : (
-                      <span>
-                        [{att.type}] {att.title || ""}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Beğenenler */}
-            <div
-              style={{
-                marginTop: "1rem",
-                borderTop: "1px solid var(--border)",
-                paddingTop: "0.9rem",
-              }}
-            >
-              {loadingEngagement ? (
-                <div className="muted">Beğenenler kontrol ediliyor...</div>
-              ) : engagement ? (
-                <div>
-                  <strong>
-                    Beğenenler (
-                    {engagement.likes_accessible
-                      ? fmtNumber(engagement.likes_total ?? engagement.likers.length, "0")
-                      : fmtNumber(selectedPost.likes_count, "0")}
-                    ):
-                  </strong>
-                  {engagement.likers.length > 0 ? (
-                    <div
-                      style={{
-                        marginTop: "0.4rem",
-                        display: "flex",
-                        flexWrap: "wrap",
-                        gap: "0.45rem",
-                      }}
-                    >
-                      {engagement.likers.map((lk) => (
-                        <a
-                          key={lk.id}
-                          href={lk.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "0.35rem",
-                            padding: "0.25rem 0.5rem",
-                            border: "1px solid var(--border)",
-                            borderRadius: "6px",
-                            fontSize: "0.85rem",
-                          }}
-                        >
-                          {lk.photo && (
-                            <img
-                              src={lk.photo}
-                              alt={lk.name}
-                              style={{
-                                width: 20,
-                                height: 20,
-                                borderRadius: "50%",
-                                objectFit: "cover",
-                              }}
-                            />
-                          )}
-                          <span>{lk.name}</span>
-                          {lk.reaction_type && (
-                            <span className="muted">({lk.reaction_type})</span>
-                          )}
-                        </a>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="muted" style={{ marginTop: "0.25rem" }}>
-                      {engagement.likes_accessible
-                        ? "Beğeni listesi boş veya anonim erişimde gizli"
-                        : "Beğeni listesi anonim erişimde görüntülenemiyor"}
-                    </div>
-                  )}
-                </div>
-              ) : null}
-            </div>
-
-
-            {/* Yorumlar (Otomatik Yüklenen + Sunucu Taraflı Sayfalama + Alt Yorumlar) */}
-            <div
-              style={{
-                marginTop: "1rem",
-                borderTop: "1px solid var(--border)",
-                paddingTop: "0.9rem",
-                display: "grid",
-                gap: "0.75rem",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "0.5rem",
-                  flexWrap: "wrap",
-                }}
-              >
-                <strong>
-                  Yorumlar{" "}
-                  {commentsTotal !== null
-                    ? `(${fmtNumber(commentsTotal, "0")})`
-                    : selectedPost.comments_count
-                    ? `(${fmtNumber(selectedPost.comments_count, "0")})`
-                    : "(0)"}
-                </strong>
-                {loadingComments && <span className="muted">Yükleniyor...</span>}
-              </div>
-
-              {commentsError && <div className="error-text">{commentsError}</div>}
-
-              {commentsOpen && !loadingComments && commentsList.length > 0 && (
-                <div style={{ display: "grid", gap: "0.6rem" }}>
-                  {commentsList.map((cm) => (
-                    <div
-                      key={cm.vk_comment_id}
-                      style={{
-                        padding: "0.6rem 0.75rem",
-                        border: "1px solid var(--border)",
-                        borderRadius: "8px",
-                        fontSize: "0.88rem",
-                        textAlign: "left",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          gap: "0.5rem",
-                        }}
-                      >
-                        <strong>
-                          {cm.author_name ||
-                            (cm.from_id ? `id${cm.from_id}` : "Bilinmeyen kullanıcı")}
-                        </strong>
-                        <span className="muted">{fmtDate(cm.published_at)}</span>
-                      </div>
-
-                      {cm.text && (
-                        <div style={{ marginTop: "0.3rem", whiteSpace: "pre-wrap" }}>
-                          {cm.text}
-                        </div>
-                      )}
-
-                      {cm.attachments && cm.attachments.length > 0 && (
-                        <div className="attachments" style={{ marginTop: "0.4rem" }}>
-                          {cm.attachments.map((att, aIdx) => (
-                            <div key={aIdx} className="attachment-item">
-                              {att.type === "photo" && att.url ? (
-                                <img
-                                  src={att.url}
-                                  alt="Yorum eki"
-                                  style={{ maxWidth: 220, borderRadius: 6 }}
-                                />
-                              ) : att.url ? (
-                                <a
-                                  href={att.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  [{att.type}] {att.title || att.url}
-                                </a>
-                              ) : null}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      <div
-                        className="muted"
-                        style={{ fontSize: "0.8rem", marginTop: "0.25rem" }}
-                      >
-                        Beğeni: {cm.likes_count}
-                        {cm.thread_count ? ` · ${cm.thread_count} alt yanıt` : ""}
-                      </div>
-
-                      {/* Alt Yorumlar (Thread / Replies) */}
-                      {cm.replies && cm.replies.length > 0 && (
-                        <div
-                          style={{
-                            marginTop: "0.55rem",
-                            paddingLeft: "0.85rem",
-                            borderLeft: "2px solid var(--accent-border)",
-                            display: "grid",
-                            gap: "0.45rem",
-                          }}
-                        >
-                          {cm.replies.map((rep) => (
-                            <div
-                              key={rep.vk_comment_id}
-                              style={{
-                                padding: "0.45rem 0.65rem",
-                                background: "var(--bg)",
-                                color: "var(--text)",
-                                border: "1px solid var(--border)",
-                                borderRadius: "6px",
-                                fontSize: "0.84rem",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  gap: "0.5rem",
-                                }}
-                              >
-                                <strong>
-                                  {rep.author_name ||
-                                    (rep.from_id
-                                      ? `id${rep.from_id}`
-                                      : "Bilinmeyen kullanıcı")}
-                                </strong>
-                                <span className="muted">
-                                  {fmtDate(rep.published_at)}
-                                </span>
-                              </div>
-                              {rep.text && (
-                                <div
-                                  style={{
-                                    marginTop: "0.2rem",
-                                    whiteSpace: "pre-wrap",
-                                  }}
-                                >
-                                  {rep.text}
-                                </div>
-                              )}
-                              <div
-                                className="muted"
-                                style={{ fontSize: "0.78rem", marginTop: "0.2rem" }}
-                              >
-                                Beğeni: {rep.likes_count}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {commentsOpen && !loadingComments && commentsList.length === 0 && !commentsError && (
-                <div className="muted">Bu gönderi için yorum bulunamadı.</div>
-              )}
-
-              {commentsOpen && commentsTotalPages > 1 && (
-                <div className="pagination" style={{ marginTop: "0.5rem" }}>
-                  <button
-                    type="button"
-                    disabled={loadingComments || commentsPage <= 1}
-                    onClick={() =>
-                      handleGoToCommentsPage(selectedPost.id, commentsPage - 1)
+          <div className="sb-block">
+            <div className="sb-title">Hızlı Erişim</div>
+            <div className="sb-sources">
+              {visibleSources.slice(0, 6).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="sb-src-item"
+                  onClick={() => {
+                    setSidebarOpen(false);
+                    if (s.source_type === "user") {
+                      setSelectedUser(s);
+                    } else {
+                      setSourceId(String(s.id));
+                      setPage(1);
+                      setView("explorer");
                     }
-                  >
-                    Önceki
-                  </button>
-                  <span>
-                    Sayfa {commentsPage} / {commentsTotalPages}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={loadingComments || commentsPage >= commentsTotalPages}
-                    onClick={() =>
-                      handleGoToCommentsPage(selectedPost.id, commentsPage + 1)
-                    }
-                  >
-                    Sonraki
-                  </button>
-                </div>
-              )}
-            </div>
-
-
-            <div style={{ marginTop: "0.9rem" }}>
-              <a href={selectedPost.url} target="_blank" rel="noopener noreferrer">
-                Orijinal VK Gönderisini Aç ↗
-              </a>
-            </div>
-          </div>
-        </div>
-      )}
-
-      
-      {/* Kişi Profil & Ek Veriler Modalı */}
-      {selectedUser && (
-        <div className="modal-backdrop" onClick={() => setSelectedUser(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div className="source-info">
-                {userProfile?.photo && (
-                  <img
-                    src={userProfile.photo}
-                    alt={selectedUser.title}
-                    className="avatar-lg"
-                  />
-                )}
-                <div>
-                  <h3 style={{ margin: 0 }}>
-                    {selectedUser.title} {userProfile?.is_verified ? "✓" : ""}
-                  </h3>
+                  }}
+                >
                   <span
-                    className={
-                      userProfile?.is_online ? "badge-online" : "badge-offline"
-                    }
-                  >
-                    {userProfile?.is_online === true
-                      ? "Şu an çevrimiçi"
-                      : userProfile?.is_online === false
-                      ? "Çevrimdışı"
-                      : "Çevrimiçi durumu: Erişilemez"}
+                    className="dot-sm"
+                    style={{ background: s.is_active ? getDotColor(s.id) : "var(--text-3)" }}
+                  />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+                    {s.title}
                   </span>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--text-3)" }}>
+                    {getSourcePostCount(s)}
+                  </span>
+                </button>
+              ))}
+              {visibleSources.length === 0 && (
+                <div style={{ padding: "4px 10px", fontSize: "12px", color: "var(--text-3)" }}>
+                  Henüz kaynak yok
                 </div>
-              </div>
-              <button onClick={() => setSelectedUser(null)}>Kapat</button>
+              )}
             </div>
+          </div>
+        </div>
 
-            <p className="muted">
-              Profil Erişimi:{" "}
-              {selectedUser.is_closed
-                ? "Kapalı Profil (yalnızca açık meta veriler erişilebilir)"
-                : "Açık Profil"}
-            </p>
-            
-            <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: "0.5rem",
+        <div className="sb-footer">
+          <div className="health-strip">
+            <div className="health-row">
+              <span>
+                <span className={`live-dot ${overview?.is_running ? "pulse" : ""}`} />
+                API & PostgreSQL
+              </span>
+              <strong>{apiLatencyMs !== null ? `${apiLatencyMs}ms` : "—"}</strong>
+            </div>
+            <div className="health-row">
+              <span>
+                <span className="live-dot" />
+                VK Web API
+              </span>
+              <strong>v5.289</strong>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="btn"
+            style={{ width: "100%", justifyContent: "space-between" }}
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <span>{theme === "dark" ? "Açık Temaya Geç" : "Koyu Temaya Geç"}</span>
+            </span>
+            <span className="chip chip-muted">{theme === "dark" ? "Koyu" : "Açık"}</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* MAIN */}
+      <div className="main">
+        <header className="topbar">
+          <button
+            type="button"
+            className="btn btn-icon mobile-btn"
+            onClick={() => setSidebarOpen((v) => !v)}
+            aria-label="Menü"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
+
+          <div className="crumb">
+            <span className="crumb-parent">{mode === "community" ? "Topluluklar" : "Kişi Profilleri"}</span>
+            <span className="crumb-sep">/</span>
+            <span className="crumb-current">{viewTitles[view]}</span>
+          </div>
+
+          <button
+            type="button"
+            className="cmd-trigger"
+            onClick={() => {
+              setCmdQuery("");
+              setCmdOpen(true);
             }}
           >
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "0.4rem",
-                fontSize: "0.85rem",
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={showEmptyFields}
-                onChange={(e) => setShowEmptyFields(e.target.checked)}
-              />
-              Erişilemeyen / boş alanları göster ({showEmptyFields ? "Açık" : "Kapalı"})
-            </label>
-          </div>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <span>Hızlı komut veya içerik ara...</span>
+            <span className="kbd">⌘K</span>
+          </button>
 
-            <div className="profile-grid">
-              <ProfileFieldRow label="Domain" value={userProfile?.domain} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Cinsiyet" value={userProfile?.sex} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Takma Ad" value={userProfile?.nickname} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Screen Name" value={userProfile?.screen_name} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Hakkında" value={userProfile?.about} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
-              <ProfileFieldRow label="Ülke" value={userProfile?.country} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Şehir" value={userProfile?.city} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Memleket" value={userProfile?.home_town} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Doğum Tarihi" value={userProfile?.bdate} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="İş / Eğitim" value={userProfile?.occupation} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="İş / Eğitim Tipi" value={userProfile?.occupation_type} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kariyer" value={userProfile?.career} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kızlık Soyadı" value={userProfile?.maiden_name} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Durum" value={userProfile?.status}showEmpty={showEmptyFields}customRender={hasMeaningfulValue(userProfile?.status) ? (<ExpandableText text={fmtFieldText(userProfile?.status, "")} limit={140} />) : showEmptyFields ? ("") : null}/>
-              <ProfileFieldRow label="İlişki Durumu" value={userProfile?.relation} showEmpty={showEmptyFields} />
-              
-              <ProfileFieldRow
-  label="Eş / Partner"
-  value={userProfile?.relation_partner}
-  showEmpty={showEmptyFields}
-  customRender={
-    hasMeaningfulValue(userProfile?.relation_partner)
-      ? renderRelationPartner(userProfile?.relation_partner)
-      : showEmptyFields
-      ? ""
-      : null
-  }
-/>
-<ProfileFieldRow
-  label="Yakınlar"
-  value={userProfile?.relatives}
-  showEmpty={showEmptyFields}
-  customRender={
-    hasMeaningfulValue(userProfile?.relatives)
-      ? renderRelatives(userProfile?.relatives)
-      : showEmptyFields
-      ? ""
-      : null
-  }
-/>
-              <ProfileFieldRow label="İletişim" value={userProfile?.contacts} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Bağlantılar" value={userProfile?.connections} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Askerlik" value={userProfile?.military} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Üniversiteler" value={userProfile?.universities} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Okullar" value={userProfile?.schools} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Eğitim" value={userProfile?.education} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Diller" value={userProfile?.languages} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kişisel Bilgiler" value={userProfile?.personal} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Saat Dilimi" value={userProfile?.timezone} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="İlgi Alanları" value={userProfile?.interests} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Aktiviteler" value={userProfile?.activities} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kitaplar" value={userProfile?.books} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="TV" value={userProfile?.tv} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Oyunlar" value={userProfile?.games} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Filmler" value={userProfile?.movies} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Müzik" value={userProfile?.music} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Alıntılar" value={userProfile?.quotes} showEmpty={showEmptyFields} customRender={hasMeaningfulValue(userProfile?.about) ? (<ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />) : showEmptyFields ? ("") : null}/>              
-              <ProfileFieldRow label="Dışa Aktarımlar" value={userProfile?.exports} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Ortak Bağlantı Sayısı" value={userProfile?.common_count} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Arkadaşlık Durumu" value={userProfile?.friend_status} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Telefon Bilgisi" value={userProfile?.has_mobile} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Duvara Yazma İzni" value={userProfile?.can_post} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Tüm Gönderileri Görme" value={userProfile?.can_see_all_posts} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Özel Mesaj İzni" value={userProfile?.can_write_private_message} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Arkadaşlık İsteği İzni" value={userProfile?.can_send_friend_request} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Gruba Davet İzni" value={userProfile?.can_be_invited_group} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Ses/Müzik Görme İzni" value={userProfile?.can_see_audio} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Akıştan Gizli" value={userProfile?.is_hidden_from_feed} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Favori Durumu" value={userProfile?.is_favorite} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Arkadaşlık Bağlantısı" value={userProfile?.is_friend} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Fotoğraf ID" value={userProfile?.photo_id} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Fotoğraf Var mı" value={userProfile?.has_photo} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kapalı Profile Erişim" value={userProfile?.can_access_closed} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Hesap Durumu (Deactivated)" value={userProfile?.deactivated} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kırpılmış Fotoğraf Verisi" value={userProfile?.crop_photo} showEmpty={showEmptyFields} />
-              <ProfileFieldRow label="Kaydedilen Gönderi Sayısı"value={getSourcePostCount(selectedUser)}showEmpty={true}customRender={fmtNumber(getSourcePostCount(selectedUser), "0")}/>
+          <button
+            type="button"
+            className={`pill-toggle ${translateEnabled ? "active" : ""}`}
+            onClick={handleToggleTranslate}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="m5 8 6 6" />
+              <path d="m4 14 6-6 2-3" />
+              <path d="M2 5h12" />
+              <path d="M7 2h1" />
+              <path d="m22 22-5-10-5 10" />
+              <path d="M14 18h6" />
+            </svg>
+            <span>{isTranslating ? "Çevriliyor..." : "TR Çeviri"}</span>
+          </button>
 
-              <ProfileFieldRow
-                  label="Takipçi Sayısı"
-                  value={userProfile?.followers_count}
-                  showEmpty={showEmptyFields}
-                  customRender={
-                    userProfile?.followers_count !== undefined && userProfile?.followers_count !== null
-                      ? fmtNumber(userProfile.followers_count, "0")
-                      : showEmptyFields
-                      ? ""
-                      : null
-                  }
-                />
-                <ProfileFieldRow
-                  label="Son Görülme"
-                  value={userProfile?.last_seen}
-                  showEmpty={showEmptyFields}
-                  customRender={
-                    userProfile?.last_seen !== undefined && userProfile?.last_seen !== null
-                      ? fmtDate(userProfile.last_seen)
-                      : showEmptyFields
-                      ? ""
-                      : null
-                  }
-                />
-              <div>
-                <strong>Web Sitesi:</strong>{" "}
-                {fmtFieldText(userProfile?.site, "Web sitesi: Erişilemez / Yok")}
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setSourceErr(null);
+              setNewRef("");
+              setSuggestions([]);
+              setAddModalOpen(true);
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            <span>{mode === "community" ? "Topluluk Ekle" : "Kişi Ekle"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={overview?.is_running}
+            onClick={() => void startLiveScrape()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <polygon points="6 3 20 12 6 21 6 3" />
+            </svg>
+            <span>{overview?.is_running ? "Toplanıyor..." : "Veri Topla"}</span>
+          </button>
+        </header>
+
+        <main className="content">
+          {/* LIVE COLLECTOR PROGRESS DOCK */}
+          {overview?.is_running && (
+            <section className="collector-dock">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "10px", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                  <span className="live-dot pulse" style={{ background: "var(--accent-2)", boxShadow: "0 0 0 4px var(--accent-soft)" }} />
+                  <strong style={{ fontSize: "13.5px" }}>AsyncTaskManager — Canlı Veri Toplama</strong>
+                  <span className="chip chip-accent">%{dockAvgPct}</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: "11.5px", color: "var(--text-3)" }}>
+                    {dockDonePosts} / {dockTargetPosts || "?"} gönderi işlendi
+                  </span>
+                  <button type="button" className="btn btn-danger btn-sm" onClick={() => void stopLiveScrape()}>
+                    Durdur
+                  </button>
+                </div>
+              </div>
+              <div className="prog-track">
+                <div className="prog-bar" style={{ width: `${dockAvgPct}%` }} />
+              </div>
+              {activeProgressList.length > 0 && (
+                <div className="prog-grid">
+                  {activeProgressList.map((item) => {
+                    const src = sources.find((s) => s.id === item.source_id);
+                    return (
+                      <div className="prog-card" key={item.source_id}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "6px" }}>
+                          <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {src?.title || `Kaynak #${item.source_id}`}
+                          </strong>
+                          <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-3)" }}>%{item.percent}</span>
+                        </div>
+                        <div className="prog-track" style={{ height: "5px" }}>
+                          <div className={`prog-bar prog-bar-${item.status}`} style={{ width: `${item.percent}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* VIEW 1: DASHBOARD (BENTO) */}
+          {view === "dashboard" && (
+            <section className="view-panel">
+              <div className="kpi-row">
+                <div className="kpi">
+                  <div className="kpi-head">
+                    <span>{mode === "community" ? "İzlenen Topluluk" : "İzlenen Kişi"}</span>
+                    <span className="chip chip-success">{overview?.active_sources ?? 0} aktif</span>
+                  </div>
+                  <div className="kpi-body">
+                    <div className="kpi-num">{overview?.total_sources ?? visibleSources.length}</div>
+                    <SparkSvg points={[2, 2, 3, 3, 3, 4, visibleSources.length + 1]} stroke="var(--accent)" />
+                  </div>
+                  <div className="kpi-foot">
+                    {Math.max(0, (overview?.total_sources ?? visibleSources.length) - (overview?.active_sources ?? 0))} pasif kaynak tarama dışı
+                  </div>
+                </div>
+
+                <div className="kpi">
+                  <div className="kpi-head">
+                    <span>Arşivlenen Gönderi</span>
+                    <span className="chip chip-accent">+{overview?.last_run?.added_count ?? 0} son çalışma</span>
+                  </div>
+                  <div className="kpi-body">
+                    <div className="kpi-num">{fmt(overview?.total_posts ?? 0)}</div>
+                    <SparkSvg points={trendData.map((d) => d.posts + 1)} stroke="var(--accent-2)" />
+                  </div>
+                  <div className="kpi-foot">Mükerrer korumalı PostgreSQL kaydı</div>
+                </div>
+
+                <div className="kpi">
+                  <div className="kpi-head">
+                    <span>Etkileşim Erişimi</span>
+                    <span className="chip chip-success">{posts?.items.length ?? 0} gönderi</span>
+                  </div>
+                  <div className="kpi-body">
+                    <div className="kpi-num">{fmt(totalViews)}</div>
+                    <SparkSvg points={trendData.map((d) => Math.max(1, d.views))} stroke="var(--success)" />
+                  </div>
+                  <div className="kpi-foot">Örneklem gönderi toplam görüntülenmesi</div>
+                </div>
+
+                <div className="kpi">
+                  <div className="kpi-head">
+                    <span>Toplama Motoru</span>
+                    <span className={`chip ${overview?.is_running ? "chip-accent" : "chip-muted"}`}>
+                      {overview?.last_run ? `Run #${overview.last_run.id}` : "Bekliyor"}
+                    </span>
+                  </div>
+                  <div className="kpi-body">
+                    <div className="kpi-num" style={{ fontSize: "21px", paddingBottom: "3px" }}>
+                      {overview?.is_running
+                        ? "Aktif..."
+                        : overview?.last_run
+                        ? STATUS_LABELS[overview.last_run.status] || overview.last_run.status
+                        : "Hazır"}
+                    </div>
+                    <SparkSvg points={[12, 14, 11, 15, 9, 14, 13]} stroke="var(--purple)" />
+                  </div>
+                  <div className="kpi-foot">Son tarama: {fmtDate(overview?.last_run?.started_at)}</div>
+                </div>
               </div>
 
-              {/* Ek Veriler */}
-              <div
-                style={{
-                  marginTop: "0.75rem",
-                  borderTop: "1px solid var(--border)",
-                  paddingTop: "0.75rem",
-                }}
-              >
-                <strong>Ek Veri Erişimi (Son Tarama):</strong>
-
-                {!userExtras ? (
-                  <div className="muted">
-                    Ek veriler henüz çekilmemiş veya erişilemez (Önce "Aktif Kişileri Topla" ile tarayın).
+              <div className="bento">
+                <div className="card">
+                  <div className="chart-header">
+                    <div>
+                      <div className="chart-title">Veri Toplama & Etkileşim Trendi</div>
+                      <div className="chart-sub">
+                        Son 7 günde çekilen gönderi hacmi ve ortalama görüntülenme (noktaların üzerine gelin)
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: "6px" }}>
+                      <span className="chip chip-accent">Gönderi Hacmi</span>
+                      <span className="chip chip-success">7 Gün</span>
+                    </div>
                   </div>
-                ) : (
-                  <>
-                    <div>
-                      <strong>Takipçiler:</strong> {renderExtraStatus(userExtras.followers)}
-                    </div>
-                    <div>
-                      <strong>Fotoğraflar:</strong> {renderExtraStatus(userExtras.photos)}
-                    </div>
-                    <div>
-                      <strong>Videolar:</strong> {renderExtraStatus(userExtras.videos)}
-                    </div>
-                    <div>
-                      <strong>Abonelikler:</strong>{" "}
-                      {!userExtras.subscriptions
-                        ? "Erişilemez / Veri yok"
-                        : userExtras.subscriptions.error
-                        ? `Hata: ${userExtras.subscriptions.error}`
-                        : userExtras.subscriptions.accessible === false
-                        ? "Erişime kapalı"
-                        : `Erişilebilir (${fmtNumber(userExtras.subscriptions.groups_total, "0")} topluluk · ${fmtNumber(userExtras.subscriptions.users_total, "0")} kişi)`}
-                    </div>
 
-                    {/* Aranabilir ve Sayfalı Takipçiler Listesi */}
-                    <div style={{ marginTop: "0.6rem" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                        <strong>Takipçiler Listesi ({dbFollowersTotal} kayıt):</strong>
-                        <label style={{ fontSize: "0.82rem", display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
-                          <input
-                            type="checkbox"
-                            checked={onlyUnfollowed}
-                            onChange={(e) => {
-                              setOnlyUnfollowed(e.target.checked);
-                              setFollowerPage(1);
-                            }}
-                          />
-                          Sadece takibi bırakanlar
-                        </label>
-                      </div>
-
-                      <div style={{ marginTop: "0.35rem", marginBottom: "0.4rem" }}>
-                        <input
-                          type="search"
-                          placeholder="Veritabanındaki takipçilerde isim veya link ara..."
-                          value={followerSearch}
-                          onChange={(e) => {
-                            setFollowerSearch(e.target.value);
-                            setFollowerPage(1);
-                          }}
-                          style={{
-                            width: "100%",
-                            padding: "0.4rem 0.6rem",
-                            border: "1px solid var(--border-input)",
-                            borderRadius: "6px",
-                            background: "var(--surface)",
-                            color: "var(--text)",
-                            fontSize: "0.85rem",
-                          }}
-                        />
-                      </div>
-
-                      {dbFollowers.length > 0 ? (
+                  <div className="chart-box">
+                    <div
+                      className="chart-tooltip"
+                      style={{
+                        opacity: hoveredPtIdx !== null ? 1 : 0,
+                        left:
+                          hoveredPtIdx !== null
+                            ? `min(calc(${(chart.pts[hoveredPtIdx].x / chart.W) * 100}% - 40px), calc(100% - 190px))`
+                            : 0,
+                        top:
+                          hoveredPtIdx !== null
+                            ? `${Math.max(4, (chart.pts[hoveredPtIdx].y / chart.H) * 100 - 24)}%`
+                            : 0,
+                      }}
+                    >
+                      {hoveredPtIdx !== null && (
                         <>
-                          <div
-                            style={{
-                              maxHeight: 200,
-                              overflowY: "auto",
-                              display: "flex",
-                              flexWrap: "wrap",
-                              gap: "0.4rem",
-                              padding: "0.4rem",
-                              border: "1px solid var(--border)",
-                              borderRadius: "6px",
+                          <strong style={{ display: "block", marginBottom: "2px" }}>
+                            {chart.pts[hoveredPtIdx].day}
+                          </strong>
+                          <span style={{ color: "var(--accent-2)", fontFamily: "var(--font-mono)" }}>
+                            {chart.pts[hoveredPtIdx].posts} gönderi
+                          </span>{" "}
+                          •{" "}
+                          <span style={{ color: "var(--text-3)" }}>
+                            {fmt(chart.pts[hoveredPtIdx].views)} görüntülenme
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <svg viewBox={`0 0 ${chart.W} ${chart.H}`} width="100%" height="100%" preserveAspectRatio="none" style={{ overflow: "visible" }}>
+                      <defs>
+                        <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.35" />
+                          <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+                        </linearGradient>
+                        <linearGradient id="lineGrad" x1="0" y1="0" x2="1" y2="0">
+                          <stop offset="0%" stopColor="var(--accent)" />
+                          <stop offset="100%" stopColor="var(--accent-2)" />
+                        </linearGradient>
+                      </defs>
+                      {[0, 0.33, 0.66, 1].map((t) => {
+                        const y = chart.padT + chart.plotH * (1 - t);
+                        return (
+                          <g key={t}>
+                            <line x1={chart.padL} y1={y} x2={chart.W - chart.padR} y2={y} stroke="var(--border)" strokeDasharray="3 4" />
+                            <text x={chart.padL - 8} y={y + 4} textAnchor="end" fill="var(--text-3)" fontSize="10.5" fontFamily="var(--font-mono)">
+                              {Math.round(chart.maxVal * t)}
+                            </text>
+                          </g>
+                        );
+                      })}
+                      <path d={chart.area} fill="url(#areaGrad)" />
+                      <path d={chart.line} fill="none" stroke="url(#lineGrad)" strokeWidth="2.6" strokeLinecap="round" />
+                      {chart.pts.map((p, idx) => (
+                        <g key={p.key}>
+                          <text x={p.x} y={chart.H - 6} textAnchor="middle" fill="var(--text-3)" fontSize="10.5">
+                            {p.day}
+                          </text>
+                          <g
+                            style={{ cursor: "pointer" }}
+                            onMouseEnter={() => setHoveredPtIdx(idx)}
+                            onMouseLeave={() => setHoveredPtIdx(null)}
+                          >
+                            <circle cx={p.x} cy={p.y} r="14" fill="transparent" />
+                            <circle cx={p.x} cy={p.y} r="4.5" fill="var(--surface)" stroke="var(--accent-2)" strokeWidth="2.5" />
+                          </g>
+                        </g>
+                      ))}
+                    </svg>
+                  </div>
+                </div>
+
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <div>
+                      <div className="chart-title">Canlı Olay Akışı</div>
+                      <div className="chart-sub">Senkronizasyon, yeni gönderi ve takipçi hareketleri</div>
+                    </div>
+                    <span className="chip chip-muted">Gerçek Zamanlı</span>
+                  </div>
+
+                  <div className="timeline">
+                    {timelineEvents.map((it, idx) => {
+                      const toneMap = {
+                        success: { background: "var(--success-soft)", color: "var(--success)" },
+                        accent: { background: "var(--accent-soft)", color: "var(--accent-hover)" },
+                        warning: { background: "var(--warning-soft)", color: "var(--warning)" },
+                        danger: { background: "var(--danger-soft)", color: "var(--danger)" },
+                        purple: { background: "var(--purple-soft)", color: "var(--purple)" },
+                      };
+                      return (
+                        <div className="tl-item" key={idx}>
+                          <div className="tl-ico" style={toneMap[it.tone]}>
+                            <CheckIcon />
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: "12.5px", fontWeight: 600 }}>{it.title}</div>
+                            <div style={{ fontSize: "11.5px", color: "var(--text-3)" }}>{it.sub}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {timelineEvents.length === 0 && (
+                      <div style={{ padding: "20px", textAlign: "center", color: "var(--text-3)", fontSize: "12.5px" }}>
+                        Henüz olay kaydı yok.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", marginBottom: "14px", flexWrap: "wrap" }}>
+                  <div>
+                    <div className="chart-title">Öne Çıkan Son Gönderiler</div>
+                    <div className="chart-sub">
+                      Bir kayda tıklayarak Gönderi Gezgini'nde tam metin, çeviri ve yorumlarıyla inceleyin
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-sm" onClick={() => setView("explorer")}>
+                    Tüm Akışı Aç →
+                  </button>
+                </div>
+
+                <div className="table-box" style={{ border: "none", borderRadius: "10px", overflowX: "auto" }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Kaynak</th>
+                        <th>İçerik Önizleme</th>
+                        <th>Tarih</th>
+                        <th>Beğeni</th>
+                        <th>Yorum</th>
+                        <th>Görüntülenme</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posts?.items || []).slice(0, 6).map((p) => {
+                        const src = sources.find((s) => s.id === p.source_id);
+                        const txt = renderText(p.id, p.text_preview);
+                        return (
+                          <tr
+                            key={p.id}
+                            style={{ cursor: "pointer" }}
+                            onClick={() => {
+                              setView("explorer");
+                              void openPostDetail(p.id);
                             }}
                           >
-                            {dbFollowers.map((f) => {
-                              const fName = f.name || `id${f.id}`;
-                              const avatar = f.photo || f.photo_url;
-                              const isUnfollowed = f.is_following === false;
-                              return (
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: "9px", whiteSpace: "nowrap" }}>
                                 <div
-                                  key={f.id}
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: "0.35rem",
-                                    padding: "0.25rem 0.5rem",
-                                    border: "1px solid var(--border)",
-                                    borderRadius: "5px",
-                                    fontSize: "0.82rem",
-                                    opacity: isUnfollowed ? 0.75 : 1,
-                                  }}
+                                  className={`avatar ${mode === "user" ? "round" : ""}`}
+                                  style={{ width: 28, height: 28, fontSize: "10.5px", background: getGradient(p.source_id) }}
                                 >
-                                  {avatar && (
-                                    <img
-                                      src={avatar}
-                                      alt={fName}
-                                      style={{ width: 18, height: 18, borderRadius: "50%", objectFit: "cover" }}
-                                    />
-                                  )}
-                                  <a href={f.url} target="_blank" rel="noopener noreferrer">
-                                    {fName}
-                                  </a>
-                                  {isUnfollowed && (
-                                    <span className="muted">
-                                      (Takibi bıraktı: {fmtDate(f.unfollowed_at)})
-                                    </span>
+                                  {src?.profile_data?.photo ? (
+                                    <img src={src.profile_data.photo} alt={p.source_title} />
+                                  ) : (
+                                    getInitials(p.source_title)
                                   )}
                                 </div>
-                              );
-                            })}
-                          </div>
+                                <strong>{p.source_title}</strong>
+                              </div>
+                            </td>
+                            <td style={{ maxWidth: "440px", color: "var(--text-2)" }}>
+                              {translateEnabled && translations[p.id] && (
+                                <span className="chip chip-purple" style={{ marginRight: "6px" }}>TR</span>
+                              )}
+                              {txt.slice(0, 96)}
+                              {txt.length > 96 ? "…" : ""}
+                            </td>
+                            <td style={{ whiteSpace: "nowrap", fontFamily: "var(--font-mono)", fontSize: "11.5px", color: "var(--text-3)" }}>
+                              {fmtDate(p.published_at)}
+                            </td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{fmt(p.likes_count)}</td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{fmt(p.comments_count)}</td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{fmt(p.views_count)}</td>
+                          </tr>
+                        );
+                      })}
+                      {(!posts || posts.items.length === 0) && (
+                        <tr>
+                          <td colSpan={6} style={{ textAlign: "center", color: "var(--text-3)", padding: "28px" }}>
+                            Henüz bu kapsamda gönderi yok.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
 
-                          {dbFollowersTotalPages > 1 && (
-                            <div
-                              style={{
-                                display: "flex",
-                                justifyContent: "space-between",
-                                alignItems: "center",
-                                marginTop: "0.4rem",
-                                fontSize: "0.82rem",
+          {/* VIEW 2: SPLIT-PANE POST EXPLORER */}
+          {view === "explorer" && (
+            <section className="view-panel">
+              <div className="toolbar">
+                <div style={{ position: "relative", flex: 1, minWidth: "210px" }}>
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    style={{ position: "absolute", left: "10px", top: "50%", transform: "translateY(-50%)", color: "var(--text-3)" }}
+                  >
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="m21 21-4.3-4.3" />
+                  </svg>
+                  <input
+                    className="input"
+                    style={{ width: "100%", paddingLeft: "32px" }}
+                    placeholder="Gönderi metninde veya kaynakta filtrele..."
+                    value={q}
+                    onChange={(e) => { setQ(e.target.value); setPage(1); }}
+                  />
+                </div>
+                <select
+                  className="select"
+                  value={sourceId}
+                  onChange={(e) => { setSourceId(e.target.value); setPage(1); }}
+                >
+                  <option value="">Tüm Kaynaklar ({visibleSources.length})</option>
+                  {visibleSources.map((s) => (
+                    <option key={s.id} value={s.id}>{s.title}</option>
+                  ))}
+                </select>
+                <input
+                  className="input"
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => { setDateFrom(e.target.value); setPage(1); }}
+                  title="Başlangıç tarihi"
+                />
+                <input
+                  className="input"
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => { setDateTo(e.target.value); setPage(1); }}
+                  title="Bitiş tarihi"
+                />
+                <select
+                  className="select"
+                  value={explorerSort}
+                  onChange={(e) => { setExplorerSort(e.target.value as ExplorerSort); setPage(1); }}
+                >
+                  <option value="newest">En Yeni</option>
+                  <option value="oldest">En Eski</option>
+                  <option value="likes">En Çok Beğenilen</option>
+                  <option value="views">En Çok Görüntülenen</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => {
+                    setQ("");
+                    setSourceId("");
+                    setDateFrom("");
+                    setDateTo("");
+                    setExplorerSort("newest");
+                    setPage(1);
+                  }}
+                >
+                  Sıfırla
+                </button>
+              </div>
+
+              <div className="explorer">
+                <div className="feed-list">
+                  {explorerPosts.map((p) => {
+                    const src = sources.find((s) => s.id === p.source_id);
+                    const txt = renderText(p.id, p.text_preview);
+                    return (
+                      <div
+                        key={p.id}
+                        className={`feed-item ${p.id === selectedPostId ? "selected" : ""}`}
+                        onClick={() => void openPostDetail(p.id)}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                          <div
+                            className={`avatar ${mode === "user" ? "round" : ""}`}
+                            style={{ background: getGradient(p.source_id) }}
+                          >
+                            {src?.profile_data?.photo ? (
+                              <img src={src.profile_data.photo} alt={p.source_title} />
+                            ) : (
+                              getInitials(p.source_title)
+                            )}
+                          </div>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 700, fontSize: "13px", display: "flex", alignItems: "center", gap: "5px" }}>
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {p.source_title}
+                              </span>
+                              {src?.profile_data?.is_verified && <VerifiedIcon />}
+                            </div>
+                            <div style={{ fontSize: "11.5px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                              {fmtDate(p.published_at)} • #{p.vk_post_id}
+                            </div>
+                          </div>
+                          {translateEnabled && translations[p.id] && <span className="chip chip-purple">TR</span>}
+                        </div>
+
+                        <div className="post-snippet">{txt}</div>
+
+                        <div className="metric-row">
+                          <span><HeartIcon /> {fmt(p.likes_count)}</span>
+                          <span><CommentIcon /> {fmt(p.comments_count)}</span>
+                          <span><ShareIcon /> {fmt(p.reposts_count)}</span>
+                          <span><EyeIcon /> {fmt(p.views_count)}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {explorerPosts.length === 0 && (
+                    <div className="card" style={{ textAlign: "center", padding: "42px", color: "var(--text-3)" }}>
+                      Filtreye uyan gönderi bulunamadı.
+                    </div>
+                  )}
+
+                  {posts && posts.total_pages > 1 && (
+                    <div className="pagination">
+                      <button type="button" className="btn btn-sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+                        Önceki
+                      </button>
+                      <span style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                        Sayfa {page} / {posts.total_pages}
+                      </span>
+                      <button type="button" className="btn btn-sm" disabled={page >= posts.total_pages} onClick={() => setPage((p) => p + 1)}>
+                        Sonraki
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Sticky Inspector */}
+                <div className="inspector">
+                  {loadingPostDetail && !selectedPost ? (
+                    <div style={{ padding: "48px", textAlign: "center", color: "var(--text-3)" }}>Yükleniyor...</div>
+                  ) : !selectedPost ? (
+                    <div style={{ padding: "48px", textAlign: "center", color: "var(--text-3)" }}>
+                      İncelemek için soldan bir gönderi seçin.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="inspector-head">
+                        <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+                          <div
+                            className={`avatar ${mode === "user" ? "round" : ""}`}
+                            style={{ background: getGradient(selectedPost.source_id) }}
+                          >
+                            {getInitials(selectedPost.source_title)}
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: "14px", display: "flex", alignItems: "center", gap: "5px" }}>
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {selectedPost.source_title}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: "11.5px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                              wall{selectedPost.vk_owner_id ?? ""}_{selectedPost.vk_post_id} • {fmtDate(selectedPost.published_at)}
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${translateEnabled ? "pill-toggle active" : ""}`}
+                            onClick={handleToggleTranslate}
+                          >
+                            {translateEnabled ? "Orijinal" : "TR Çevir"}
+                          </button>
+                          <a className="btn btn-sm" href={selectedPost.url} target="_blank" rel="noreferrer">
+                            VK <ExtIcon />
+                          </a>
+                        </div>
+                      </div>
+
+                      <div className="inspector-body">
+                        <div className="post-full-box">
+                          {translateEnabled && translations[selectedPost.id] && (
+                            <div style={{ marginBottom: "8px" }}>
+                              <span className="chip chip-purple">Türkçe Çeviri Aktif • Önbellekli</span>
+                            </div>
+                          )}
+                          {translateEnabled && translations[selectedPost.id]
+                            ? translations[selectedPost.id]
+                            : selectedPost.text || "(Metin yok)"}
+                        </div>
+
+                        <div className="stat-strip">
+                          <div className="stat-cell"><span>Beğeni</span><strong>{fmt(selectedPost.likes_count)}</strong></div>
+                          <div className="stat-cell"><span>Yorum</span><strong>{fmt(selectedPost.comments_count)}</strong></div>
+                          <div className="stat-cell"><span>Paylaşım</span><strong>{fmt(selectedPost.reposts_count)}</strong></div>
+                          <div className="stat-cell"><span>Görüntülenme</span><strong>{fmt(selectedPost.views_count)}</strong></div>
+                        </div>
+
+                        {selectedPost.attachments && selectedPost.attachments.length > 0 && (
+                          <div>
+                            <div style={{ fontSize: "11.5px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--text-3)", marginBottom: "7px" }}>
+                              Ekler ({selectedPost.attachments.length})
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: "7px" }}>
+                              {selectedPost.attachments.map((a, idx) =>
+                                a.type === "photo" && a.url ? (
+                                  <a key={idx} href={a.url} target="_blank" rel="noreferrer">
+                                    <img src={a.url} alt={a.title || "Ek"} className="media-photo" />
+                                  </a>
+                                ) : (
+                                  <a
+                                    key={idx}
+                                    href={a.url || "#"}
+                                    target={a.url ? "_blank" : undefined}
+                                    rel="noreferrer"
+                                    className="media-chip"
+                                  >
+                                    <PaperclipIcon /> <strong>{a.type}:</strong> {a.title || a.url || "Ek"}
+                                  </a>
+                                )
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Beğenenler */}
+                        <div>
+                          <div style={{ fontSize: "12.5px", fontWeight: 700, marginBottom: "7px" }}>
+                            Beğenenler (
+                            {engagement?.likes_accessible
+                              ? fmt(engagement.likes_total ?? engagement.likers.length)
+                              : fmt(selectedPost.likes_count)}
+                            )
+                          </div>
+                          {loadingEngagement ? (
+                            <div style={{ fontSize: "12px", color: "var(--text-3)" }}>Beğenenler kontrol ediliyor...</div>
+                          ) : engagement && engagement.likers.length > 0 ? (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                              {engagement.likers.map((lk) => (
+                                <a key={lk.id} href={lk.url} target="_blank" rel="noreferrer" className="liker-pill">
+                                  {lk.photo && <img src={lk.photo} alt={lk.name} />}
+                                  <span>{lk.name}</span>
+                                </a>
+                              ))}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                              {engagement?.likes_accessible
+                                ? "Beğeni listesi boş veya anonim erişimde gizli."
+                                : "Beğeni listesi anonim erişimde görüntülenemiyor."}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Yorumlar & Alt Yanıtlar */}
+                        <div>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "9px" }}>
+                            <span style={{ fontSize: "13px", fontWeight: 700 }}>
+                              Yorumlar & Alt Yanıtlar ({fmt(commentsTotal ?? selectedPost.comments_count)})
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={loadingComments}
+                              onClick={() => {
+                                void fetchCommentsPage(selectedPost.id, commentsPage);
+                                toast("Yorumlar VK API üzerinden yenilendi.", "success");
                               }}
                             >
+                              <RefreshIcon /> {loadingComments ? "Yükleniyor..." : "Yorumları Çek"}
+                            </button>
+                          </div>
+
+                          {commentsError && (
+                            <div style={{ color: "var(--danger)", fontSize: "12px", marginBottom: "8px" }}>{commentsError}</div>
+                          )}
+
+                          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                            {commentsList.length > 0 ? (
+                              commentsList.map((c) => (
+                                <div className="comment-card" key={c.vk_comment_id}>
+                                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", marginBottom: "4px", gap: "8px" }}>
+                                    <strong>{c.author_name || (c.from_id ? `id${c.from_id}` : "Bilinmeyen")}</strong>
+                                    <span style={{ color: "var(--text-3)", fontFamily: "var(--font-mono)", display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                                      {fmtDate(c.published_at)} • <HeartIcon /> {c.likes_count}
+                                    </span>
+                                  </div>
+                                  {c.text && (
+                                    <div style={{ fontSize: "12.8px", color: "var(--text-2)", whiteSpace: "pre-wrap" }}>
+                                      {c.text}
+                                    </div>
+                                  )}
+                                  {(c.replies || []).map((r) => (
+                                    <div className="comment-reply" key={r.vk_comment_id}>
+                                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11.5px", marginBottom: "2px", gap: "8px" }}>
+                                        <strong>{r.author_name || (r.from_id ? `id${r.from_id}` : "Bilinmeyen")}</strong>
+                                        <span style={{ color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                                          {fmtDate(r.published_at)} • {r.likes_count}
+                                        </span>
+                                      </div>
+                                      {r.text && (
+                                        <div style={{ fontSize: "12.3px", color: "var(--text-2)", whiteSpace: "pre-wrap" }}>
+                                          {r.text}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              ))
+                            ) : (
+                              !loadingComments && (
+                                <div style={{ padding: "14px", borderRadius: "10px", background: "var(--bg-elevated)", border: "1px dashed var(--border)", fontSize: "12.5px", color: "var(--text-3)" }}>
+                                  Henüz senkronize edilmiş yorum yok.
+                                </div>
+                              )
+                            )}
+                          </div>
+
+                          {commentsTotalPages > 1 && (
+                            <div className="pagination" style={{ marginTop: "10px" }}>
                               <button
                                 type="button"
-                                disabled={followerPage <= 1}
-                                onClick={() => setFollowerPage((p) => Math.max(1, p - 1))}
+                                className="btn btn-sm"
+                                disabled={loadingComments || commentsPage <= 1}
+                                onClick={() => void fetchCommentsPage(selectedPost.id, commentsPage - 1)}
                               >
                                 Önceki
                               </button>
-                              <span className="muted">
-                                Sayfa {followerPage} / {dbFollowersTotalPages}
+                              <span style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                                Sayfa {commentsPage} / {commentsTotalPages}
                               </span>
                               <button
                                 type="button"
-                                disabled={followerPage >= dbFollowersTotalPages}
-                                onClick={() =>
-                                  setFollowerPage((p) => Math.min(dbFollowersTotalPages, p + 1))
-                                }
+                                className="btn btn-sm"
+                                disabled={loadingComments || commentsPage >= commentsTotalPages}
+                                onClick={() => void fetchCommentsPage(selectedPost.id, commentsPage + 1)}
                               >
                                 Sonraki
                               </button>
                             </div>
                           )}
-                        </>
-                      ) : (
-                        <div className="muted">Kayıtlı takipçi bulunamadı.</div>
-                      )}
-                    </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
 
-                    {/* Fotoğraflar */}
-                    <div style={{ marginTop: "0.6rem" }}>
-                      <strong>Fotoğraflar ({photoEntries.length} kayıt gösteriliyor):</strong>
-                      {photoEntries.length > 0 ? (
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: "0.5rem",
-                            flexWrap: "wrap",
-                            marginTop: "0.35rem",
-                          }}
-                        >
-                          {photoEntries.map((ph, idx) => (
-                            <a
-                              key={`${ph.id}-${idx}`}
-                              href={ph.link}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              title={ph.text || ph.link}
+          {/* VIEW 3: SOURCES */}
+          {view === "sources" && (
+            <section className="view-panel">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "16px", flexWrap: "wrap" }}>
+                <div>
+                  <h2 style={{ fontSize: "18px", fontWeight: 800, letterSpacing: "-0.02em" }}>
+                    {mode === "community" ? "Takip Edilen Topluluklar" : "Takip Edilen Kişi Profilleri"}
+                  </h2>
+                  <p style={{ fontSize: "12.5px", color: "var(--text-3)" }}>
+                    Aktif kaynaklar zamanlı ve manuel toplamalara dahil edilir. Kişi profillerinde Dossier çekmecesiyle kapalı/açık erişim matrisi ve takipten çıkanlar izlenebilir.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: "8px" }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => handleSetMode(mode === "community" ? "user" : "community")}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M17 2l4 4-4 4" />
+                      <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+                      <path d="M7 22l-4-4 4-4" />
+                      <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+                    </svg>
+                    Mod Değiştir
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setSourceErr(null);
+                      setNewRef("");
+                      setSuggestions([]);
+                      setAddModalOpen(true);
+                    }}
+                  >
+                    + Yeni Kaynak
+                  </button>
+                </div>
+              </div>
+
+              <div className="sources-grid">
+                {visibleSources.map((s) => {
+                  const grad = getGradient(s.id);
+                  const prog = progressMap[s.id];
+                  return (
+                    <div className={`src-card ${s.is_active ? "" : "paused"}`} key={s.id}>
+                      <div className="src-cover" style={{ background: grad, opacity: 0.88 }} />
+                      <div className="src-body">
+                        <div className="src-avatar-row">
+                          <div
+                            className={`src-avatar-lg ${s.source_type === "user" ? "round" : ""}`}
+                            style={{ background: grad }}
+                          >
+                            {s.profile_data?.photo ? (
+                              <img src={s.profile_data.photo} alt={s.title} />
+                            ) : (
+                              getInitials(s.title)
+                            )}
+                            {s.profile_data?.is_online && (
+                              <span className="online-pin" style={{ width: 12, height: 12, borderColor: "var(--surface)" }} />
+                            )}
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px", paddingBottom: "2px" }}>
+                            <span style={{ fontSize: "11.5px", color: "var(--text-3)" }}>
+                              {s.is_active ? "Aktif" : "Pasif"}
+                            </span>
+                            <button
+                              type="button"
+                              className={`switch ${s.is_active ? "on" : ""}`}
+                              onClick={() => void handleToggleSource(s)}
+                              aria-label="Aktif/Pasif"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: "15px", display: "flex", alignItems: "center", gap: "5px" }}>
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {s.title}
+                            </span>
+                            {s.profile_data?.is_verified && <VerifiedIcon />}
+                          </div>
+                          <a
+                            href={s.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}
+                          >
+                            @{s.screen_name || (s.source_type === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)} • id {s.vk_owner_id}
+                          </a>
+                        </div>
+
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                          {s.sync_status === "pending" || s.sync_status === "processing" ? (
+                            <span className="chip chip-accent">Senkronize ediliyor</span>
+                          ) : s.sync_status === "failed" ? (
+                            <span className="chip chip-danger" title={s.sync_error || ""}>Senkron hatası</span>
+                          ) : (
+                            <span className="chip chip-success"><CheckIcon /> Hazır</span>
+                          )}
+                          {s.source_type === "user" ? (
+                            s.is_closed ? (
+                              <span className="chip chip-warning"><LockIcon /> Kapalı Profil</span>
+                            ) : (
+                              <span className="chip chip-muted">Açık Profil</span>
+                            )
+                          ) : (
+                            <span className="chip chip-muted">Son kontrol: {fmtDate(s.updated_at)}</span>
+                          )}
+                        </div>
+
+                        <div className="stat-strip" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                          <div className="stat-cell">
+                            <span>{s.source_type === "community" ? "Kayıt Tarihi" : "Takipçi"}</span>
+                            <strong style={s.source_type === "community" ? { fontSize: "12.5px" } : undefined}>
+                              {s.source_type === "community"
+                                ? fmtDate(s.created_at)
+                                : fmt(s.profile_data?.followers_count)}
+                            </strong>
+                          </div>
+                          <div className="stat-cell">
+                            <span>Arşiv Gönderi</span>
+                            <strong>{fmt(getSourcePostCount(s))}</strong>
+                          </div>
+                        </div>
+
+                        {prog && (
+                          <div>
+                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11.5px", color: "var(--text-3)", marginBottom: "4px" }}>
+                              <span>{STATUS_LABELS[prog.status] || prog.status}</span>
+                              <span style={{ fontFamily: "var(--font-mono)" }}>
+                                {prog.target != null ? `${prog.fetched}/${prog.target} (%${prog.percent})` : `${prog.fetched} gönderi`}
+                              </span>
+                            </div>
+                            <div className="prog-track" style={{ height: "5px" }}>
+                              <div className={`prog-bar prog-bar-${prog.status}`} style={{ width: `${prog.percent}%` }} />
+                            </div>
+                          </div>
+                        )}
+
+                        <div style={{ display: "flex", gap: "7px", marginTop: "auto" }}>
+                          {s.source_type === "user" ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                style={{ flex: 1 }}
+                                onClick={() => setSelectedUser(s)}
+                              >
+                                Profil Dossier & Takipçiler
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-icon"
+                                title="Profili Güncelle"
+                                disabled={syncingProfileId === s.id}
+                                onClick={() => void handleSyncProfile(s)}
+                              >
+                                <RefreshIcon />
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                setSourceId(String(s.id));
+                                setPage(1);
+                                setView("explorer");
+                              }}
                             >
-                              <img
-                                src={ph.url}
-                                alt={ph.text || "Profil fotoğrafı"}
-                                style={{
-                                  width: 72,
-                                  height: 72,
-                                  objectFit: "cover",
-                                  borderRadius: 6,
-                                  border: "1px solid var(--border)",
-                                }}
-                              />
-                            </a>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="muted">
-                          {userExtras.photos?.error
-                            ? `Hata: ${userExtras.photos.error}`
-                            : "Fotoğraf bulunamadı veya erişilemez"}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Videolar */}
-                    <div style={{ marginTop: "0.6rem" }}>
-                      <strong>Videolar ({videoEntries.length} kayıt gösteriliyor):</strong>
-                      {videoEntries.length > 0 ? (
-                        <ul style={{ margin: "0.25rem 0", paddingLeft: "1.2rem" }}>
-                          {videoEntries.map((v, idx) => (
-                            <li key={`${v.id}-${idx}`}>
-                              <a href={v.link} target="_blank" rel="noopener noreferrer">
-                                {v.title}
-                              </a>
-                              {v.views !== undefined && v.views !== null && (
-                                <span className="muted">
-                                  {" "}
-                                  ({fmtNumber(v.views, "0")} görüntülenme)
-                                </span>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <div className="muted">
-                          {userExtras.videos?.error
-                            ? `Hata: ${userExtras.videos.error}`
-                            : "Video bulunamadı veya erişilemez"}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Takip Edilen Topluluklar */}
-                    <div style={{ marginTop: "0.6rem" }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: "0.5rem",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <strong>
-                          Takip Edilen Topluluklar ({userExtras.subscriptions?.groups_total ?? subGroupEntries.length}):
-                        </strong>
-                        {subGroupEntries.length > 10 && (
+                              Gönderileri İncele
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => setShowAllSubGroups((v) => !v)}
-                            style={{ fontSize: "0.8rem", padding: "0.2rem 0.5rem" }}
+                            className="btn btn-sm btn-icon"
+                            style={{ color: "var(--danger)" }}
+                            title="Sil"
+                            onClick={() => void handleDeleteSource(s)}
                           >
-                            {showAllSubGroups
-                              ? "Daralt (İlk 10)"
-                              : `Tümünü Göster (${subGroupEntries.length})`}
+                            <TrashIcon />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                {visibleSources.length === 0 && (
+                  <div className="card" style={{ gridColumn: "1 / -1", textAlign: "center", padding: "36px", color: "var(--text-3)" }}>
+                    Henüz bu kapsamda tanımlı kaynak yok.
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* VIEW 4: COLLECTOR STUDIO */}
+          {view === "collector" && (
+            <section className="view-panel">
+              <div className="studio-grid">
+                <div className="card">
+                  <div className="chart-title" style={{ marginBottom: "3px" }}>
+                    Tarih & Saat Aralıklı Toplama Görevi
+                  </div>
+                  <div className="chart-sub" style={{ marginBottom: "16px" }}>
+                    Aktif kaynakları belirlenen zaman penceresinde upsert mantığıyla tarar (tarih boşsa limit kullanılır)
+                  </div>
+
+                  <div className="form-2">
+                    <div className="field">
+                      <label>Hedef Kaynak Grubu</label>
+                      <select
+                        className="select"
+                        value={colScope}
+                        onChange={(e) => setColScope(e.target.value as CollectorScope)}
+                      >
+                        <option value="community">Aktif Topluluklar</option>
+                        <option value="user">Aktif Kişi Profilleri</option>
+                        <option value="all">Tüm Aktif Kaynaklar</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Kaynak Başı Gönderi Limiti</label>
+                      <input
+                        className="input"
+                        type="number"
+                        min={1}
+                        max={1000}
+                        value={colLimit}
+                        onChange={(e) => setColLimit(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Başlangıç Tarihi</label>
+                      <input
+                        className="input"
+                        type="date"
+                        value={colStartDate}
+                        onChange={(e) => setColStartDate(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Başlangıç Saati</label>
+                      <input
+                        className="input"
+                        type="time"
+                        value={colStartTime}
+                        onChange={(e) => setColStartTime(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Bitiş Tarihi</label>
+                      <input
+                        className="input"
+                        type="date"
+                        value={colEndDate}
+                        onChange={(e) => setColEndDate(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Bitiş Saati</label>
+                      <input
+                        className="input"
+                        type="time"
+                        value={colEndTime}
+                        onChange={(e) => setColEndTime(e.target.value)}
+                      />
+                    </div>
+                    <div className="field full">
+                      <label>Hızlı Aralık Seçimi</label>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                        <button type="button" className="btn btn-sm" onClick={() => setColPreset(1)}>Son 24 Saat</button>
+                        <button type="button" className="btn btn-sm" onClick={() => setColPreset(7)}>Son 7 Gün</button>
+                        <button type="button" className="btn btn-sm" onClick={() => setColPreset(30)}>Son 30 Gün</button>
+                        <button type="button" className="btn btn-sm" onClick={() => setColPreset(0)}>Sınırsız</button>
+                      </div>
+                    </div>
+                    <div className="field full">
+                      <label>Otomatik JSONL Çıktı Dizini (Opsiyonel)</label>
+                      <input
+                        className="input"
+                        placeholder="./exports/vk_2026_12_09"
+                        value={exportDir}
+                        onChange={(e) => setExportDir(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: "8px", marginTop: "16px" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={overview?.is_running}
+                      onClick={() => void startLiveScrape()}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                        <polygon points="6 3 20 12 6 21 6 3" />
+                      </svg>
+                      Toplamayı Başlat
+                    </button>
+                    <button type="button" className="btn" onClick={() => void stopLiveScrape()}>
+                      Durdur
+                    </button>
+                  </div>
+                </div>
+
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <div>
+                      <div className="chart-title">Canlı Görev Konsolu</div>
+                      <div className="chart-sub">AsyncTaskManager istek ve hız limiti günlüğü</div>
+                    </div>
+                    <span className={`chip ${overview?.is_running ? "chip-accent" : "chip-success"}`}>
+                      {overview?.is_running ? "Çalışıyor" : "Boşta"}
+                    </span>
+                  </div>
+                  <div className="terminal">
+                    {logs.map((l) => (
+                      <div key={l.id}>
+                        <span className="log-ts">[{l.ts}]</span>{" "}
+                        <span className={`log-${l.level}`}>{l.msg}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                    <span className="chip chip-muted">Upsert: (source_id, vk_post_id)</span>
+                    <span className="chip chip-muted">Celery + Redis</span>
+                    <span className="chip chip-muted">Otomatik Retry: 3x</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="table-box" style={{ marginTop: "16px", overflowX: "auto" }}>
+                <div style={{ padding: "14px 18px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div>
+                    <div className="chart-title">Çalışma Geçmişi (scrape_runs)</div>
+                    <div className="chart-sub">Tamamlanan, kısmi veya durdurulan tüm toplama kayıtları</div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                    <span className="chip chip-muted">{scrapeRuns.length} çalışma</span>
+                    <button type="button" className="btn btn-sm" onClick={() => void loadRuns()}>
+                      <RefreshIcon /> Yenile
+                    </button>
+                  </div>
+                </div>
+
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Run</th>
+                      <th>Başlangıç</th>
+                      <th>Süre</th>
+                      <th>Durum</th>
+                      <th>Eklenen</th>
+                      <th>Güncellenen</th>
+                      <th>Özet</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {scrapeRuns.slice(0, 25).map((r) => {
+                      const hasErr = Boolean(r.error_summary) || r.status === "failed" || r.status === "partial";
+                      const badgeCls =
+                        r.status === "completed"
+                          ? "chip-success"
+                          : r.status === "partial"
+                          ? "chip-warning"
+                          : r.status === "failed" || r.status === "stopped"
+                          ? "chip-danger"
+                          : "chip-accent";
+                      return (
+                        <tr key={r.id}>
+                          <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>#{r.id}</td>
+                          <td style={{ fontFamily: "var(--font-mono)", fontSize: "12px", whiteSpace: "nowrap" }}>
+                            {fmtDate(r.started_at)}
+                          </td>
+                          <td style={{ fontFamily: "var(--font-mono)", color: "var(--text-3)", whiteSpace: "nowrap" }}>
+                            {fmtDuration(r.started_at, r.finished_at)}
+                          </td>
+                          <td>
+                            <span className={`chip ${badgeCls}`}>{STATUS_LABELS[r.status] || r.status}</span>
+                          </td>
+                          <td style={{ fontFamily: "var(--font-mono)", color: "var(--success)", fontWeight: 700 }}>
+                            +{r.added_count}
+                          </td>
+                          <td style={{ fontFamily: "var(--font-mono)" }}>{r.updated_count}</td>
+                          <td style={{ color: "var(--text-2)" }}>
+                            {hasErr ? (
+                              <div>
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                                  <span style={{ color: "var(--danger)", fontWeight: 600 }}>
+                                    {getFriendlyErrorMessage(r.error_summary, r.status)}
+                                  </span>
+                                  {r.error_summary && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      onClick={() => setExpandedRunId(expandedRunId === r.id ? null : r.id)}
+                                    >
+                                      {expandedRunId === r.id ? "Gizle" : "Ayrıntı"}
+                                    </button>
+                                  )}
+                                </div>
+                                {expandedRunId === r.id && r.error_summary && (
+                                  <pre className="raw-err-box">{r.error_summary}</pre>
+                                )}
+                              </div>
+                            ) : (
+                              "Tamamlandı"
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {scrapeRuns.length === 0 && (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: "center", color: "var(--text-3)", padding: "24px" }}>
+                          Henüz çalışma kaydı yok.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* VIEW 5: JSONL EXPORT STUDIO */}
+          {view === "export" && (
+            <section className="view-panel">
+              <div className="studio-grid">
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+                  <div>
+                    <div className="chart-title">JSONL Dışa Aktarım Stüdyosu</div>
+                    <div className="chart-sub">
+                      Veritabanındaki koleksiyonları satır bazlı JSON (.jsonl) dosyalarına aktarır
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label>Sunucu Hedef Klasörü (export_dir)</label>
+                    <input
+                      className="input"
+                      placeholder="./exports/vk_snapshot_2026_12_09"
+                      value={exportDir}
+                      onChange={(e) => setExportDir(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                    {exportMeta.map((m) => {
+                      const on = exportChecks[m.k];
+                      return (
+                        <div
+                          key={m.k}
+                          className={`check-card ${on ? "checked" : ""}`}
+                          onClick={() => setExportChecks((prev) => ({ ...prev, [m.k]: !prev[m.k] }))}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                            <input
+                              type="checkbox"
+                              checked={on}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={() => setExportChecks((prev) => ({ ...prev, [m.k]: !prev[m.k] }))}
+                            />
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: "12.8px" }}>{m.label}</div>
+                              <div style={{ fontSize: "11px", fontFamily: "var(--font-mono)", color: "var(--text-3)" }}>
+                                {m.file}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="chip chip-muted">{fmt(m.rows)} satır</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "11px 13px", borderRadius: "10px", background: "var(--bg-elevated)", border: "1px solid var(--border)", fontSize: "12.5px" }}>
+                    <span style={{ color: "var(--text-3)" }}>Tahmini Çıktı Boyutu</span>
+                    <strong style={{ fontFamily: "var(--font-mono)" }}>
+                      ~{exportTotals.mb} MB • {fmt(exportTotals.rows)} satır
+                    </strong>
+                  </div>
+
+                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={isExportingJsonl || !exportDir.trim()}
+                      onClick={() => void runServerExport()}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="7 10 12 15 17 10" />
+                        <line x1="12" y1="15" x2="12" y2="3" />
+                      </svg>
+                      {isExportingJsonl ? "Aktarılıyor..." : "Sunucuya Dışa Aktar"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        const blob = new Blob([jsonlPreviewText + "\n"], { type: "application/x-ndjson" });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = `vk-scrape-${jsonlTab}.jsonl`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                        toast(`vk-scrape-${jsonlTab}.jsonl indirildi.`, "success");
+                      }}
+                    >
+                      Örnek .jsonl İndir
+                    </button>
+                  </div>
+                </div>
+
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <div>
+                      <div className="chart-title">Canlı JSONL Önizleyici</div>
+                      <div className="chart-sub">Dosya bazlı çıktı şemasını inceleyin</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(jsonlPreviewText).catch(() => {});
+                        toast(`${jsonlTab}.jsonl örneği panoya kopyalandı.`, "success");
+                      }}
+                    >
+                      Kopyala
+                    </button>
+                  </div>
+
+                  <div className="code-tabs">
+                    {(["posts", "comments", "users", "followers"] as JsonlTab[]).map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        className={`code-tab ${jsonlTab === tab ? "active" : ""}`}
+                        onClick={() => setJsonlTab(tab)}
+                      >
+                        {tab}.jsonl
+                      </button>
+                    ))}
+                  </div>
+
+                  <pre className="terminal" style={{ height: "288px", margin: 0, whiteSpace: "pre" }}>
+                    {jsonlPreviewText}
+                  </pre>
+                </div>
+              </div>
+            </section>
+          )}
+        </main>
+      </div>
+
+      {/* BACKDROP */}
+      <div className={`backdrop ${anyOverlayOpen ? "open" : ""}`} onClick={closeOverlays} />
+
+      {/* USER PROFILE DOSSIER DRAWER */}
+      <aside className={`drawer ${selectedUser ? "open" : ""}`}>
+        {selectedUser && (
+          <>
+            <div className="inspector-head">
+              <div>
+                <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", color: "var(--text-3)" }}>
+                  Kişi Dossier • owner_id {selectedUser.vk_owner_id}
+                </div>
+                <h3 style={{ fontSize: "15.5px", fontWeight: 700 }}>{selectedUser.title}</h3>
+              </div>
+              <div style={{ display: "flex", gap: "6px" }}>
+                <a href={selectedUser.url} target="_blank" rel="noreferrer" className="btn btn-sm">
+                  VK'da Aç <ExtIcon />
+                </a>
+                <button type="button" className="btn btn-icon btn-sm" onClick={closeOverlays}>
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="inspector-body">
+              <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
+                <div className="src-avatar-lg round" style={{ background: getGradient(selectedUser.id), borderColor: "var(--border-strong)" }}>
+                  {userProfile?.photo ? (
+                    <img src={userProfile.photo} alt={selectedUser.title} />
+                  ) : (
+                    getInitials(selectedUser.title)
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: "16px", display: "flex", alignItems: "center", gap: "5px" }}>
+                    {selectedUser.title} {userProfile?.is_verified && <VerifiedIcon />}
+                  </div>
+                  <div style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                    @{selectedUser.screen_name || `id${selectedUser.vk_owner_id}`}
+                  </div>
+                  <div style={{ marginTop: "6px", display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                    {selectedUser.is_closed ? (
+                      <span className="chip chip-warning"><LockIcon /> Kapalı Profil</span>
+                    ) : (
+                      <span className="chip chip-success">Açık Profil</span>
+                    )}
+                    <span className="chip chip-muted">{fmt(userProfile?.followers_count)} takipçi</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={syncingProfileId === selectedUser.id}
+                  onClick={() => void handleSyncProfile(selectedUser)}
+                >
+                  <RefreshIcon /> Yenile
+                </button>
+              </div>
+
+              <div className="tabs">
+                <button type="button" className={`tab ${dossierTab === "overview" ? "active" : ""}`} onClick={() => setDossierTab("overview")}>
+                  Profil Bilgileri
+                </button>
+                <button type="button" className={`tab ${dossierTab === "followers" ? "active" : ""}`} onClick={() => setDossierTab("followers")}>
+                  Takipçiler & Çıkanlar
+                </button>
+                <button type="button" className={`tab ${dossierTab === "matrix" ? "active" : ""}`} onClick={() => setDossierTab("matrix")}>
+                  API Erişim Matrisi
+                </button>
+              </div>
+
+              {dossierTab === "overview" && (
+                <>
+                  {selectedUser.is_closed && (
+                    <div style={{ padding: "12px 14px", borderRadius: "10px", background: "var(--warning-soft)", border: "1px solid var(--warning-border)", fontSize: "12.5px", color: "var(--text-2)" }}>
+                      Kapalı profil: yalnızca temel açık profil alanları kaydedildi. Duvar, fotoğraf/video ve takipçi uç noktaları kısıtlıdır.
+                    </div>
+                  )}
+
+                  <div className="kv-grid">
+                    <KvItem
+  label="Şehir / Ülke"
+  value={
+    hasMeaningfulValue(userProfile?.city) || hasMeaningfulValue(userProfile?.country)
+      ? `${fmtFieldText(userProfile?.city)} (${fmtFieldText(userProfile?.country)})`
+      : null
+  }
+  showEmpty={showAllProfileFields && showEmptyFields}
+/><KvItem label="Doğum Tarihi" value={userProfile?.bdate} showEmpty />
+                    <KvItem label="Meslek / Kurum" value={userProfile?.occupation} showEmpty />
+                    <KvItem label="Eğitim" value={userProfile?.education || userProfile?.universities} showEmpty />
+                    <KvItem
+                      label="Son Görülme"
+                      value={userProfile?.last_seen}
+                      showEmpty
+                      customRender={userProfile?.is_online ? "Çevrimiçi" : fmtDate(userProfile?.last_seen)}
+                    />
+                    <KvItem label="Diller" value={userProfile?.languages} showEmpty />
+                    <KvItem
+                      label="Durum Mesajı"
+                      value={userProfile?.status}
+                      showEmpty
+                      full
+                      customRender={
+                        hasMeaningfulValue(userProfile?.status)
+                          ? <ExpandableText text={fmtFieldText(userProfile?.status, "")} limit={140} />
+                          : "—"
+                      }
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setShowAllProfileFields((v) => !v)}
+                    >
+                      {showAllProfileFields ? "Detaylı Alanları Gizle" : "Tüm Profil Alanlarını Göster"}
+                    </button>
+                    {showAllProfileFields && (
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer", color: "var(--text-3)" }}>
+                        <input type="checkbox" checked={showEmptyFields} onChange={(e) => setShowEmptyFields(e.target.checked)} />
+                        Boş alanları da göster
+                      </label>
+                    )}
+                  </div>
+
+                  {showAllProfileFields && (
+                    <div className="kv-grid">
+                      <KvItem label="Domain" value={userProfile?.domain} showEmpty={showEmptyFields} />
+                      <KvItem label="Cinsiyet" value={userProfile?.sex} showEmpty={showEmptyFields} />
+                      <KvItem label="Takma Ad" value={userProfile?.nickname} showEmpty={showEmptyFields} />
+                      <KvItem label="Memleket" value={userProfile?.home_town} showEmpty={showEmptyFields} />
+                      <KvItem label="Kızlık Soyadı" value={userProfile?.maiden_name} showEmpty={showEmptyFields} />
+                      <KvItem label="İlişki Durumu" value={userProfile?.relation} showEmpty={showEmptyFields} />
+                      <KvItem label="Kariyer" value={userProfile?.career} showEmpty={showEmptyFields} full />
+                      <KvItem
+                        label="Hakkında"
+                        value={userProfile?.about}
+                        showEmpty={showEmptyFields}
+                        full
+                        customRender={
+                          hasMeaningfulValue(userProfile?.about)
+                            ? <ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />
+                            : showEmptyFields ? "—" : null
+                        }
+                      />
+                      <KvItem
+                        label="Eş / Partner"
+                        value={userProfile?.relation_partner}
+                        showEmpty={showEmptyFields}
+                        customRender={
+                          hasMeaningfulValue(userProfile?.relation_partner)
+                            ? renderRelationPartner(userProfile?.relation_partner)
+                            : showEmptyFields ? "—" : null
+                        }
+                      />
+                      <KvItem
+                        label="Yakınlar"
+                        value={userProfile?.relatives}
+                        showEmpty={showEmptyFields}
+                        full
+                        customRender={
+                          hasMeaningfulValue(userProfile?.relatives)
+                            ? renderRelatives(userProfile?.relatives)
+                            : showEmptyFields ? "—" : null
+                        }
+                      />
+                      <KvItem label="Web Sitesi" value={userProfile?.site} showEmpty={showEmptyFields} />
+                      <KvItem label="İletişim" value={userProfile?.contacts} showEmpty={showEmptyFields} />
+                      <KvItem label="Askerlik" value={userProfile?.military} showEmpty={showEmptyFields} />
+                      <KvItem label="Okullar" value={userProfile?.schools} showEmpty={showEmptyFields} full />
+                      <KvItem label="İlgi Alanları" value={userProfile?.interests} showEmpty={showEmptyFields} />
+                      <KvItem label="Aktiviteler" value={userProfile?.activities} showEmpty={showEmptyFields} />
+                      <KvItem label="Kitaplar" value={userProfile?.books} showEmpty={showEmptyFields} />
+                      <KvItem label="Filmler" value={userProfile?.movies} showEmpty={showEmptyFields} />
+                      <KvItem label="Müzik" value={userProfile?.music} showEmpty={showEmptyFields} />
+                      <KvItem label="Oyunlar" value={userProfile?.games} showEmpty={showEmptyFields} />
+                      <KvItem
+                        label="Alıntılar"
+                        value={userProfile?.quotes}
+                        showEmpty={showEmptyFields}
+                        full
+                        customRender={
+                          hasMeaningfulValue(userProfile?.quotes)
+                            ? <ExpandableText text={fmtFieldText(userProfile?.quotes, "")} limit={140} />
+                            : showEmptyFields ? "—" : null
+                        }
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {dossierTab === "followers" && (
+                <>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
+                    <span style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                      Veritabanında {fmt(dbFollowersTotal)} takipçi • Değişim izleme aktif
+                    </span>
+                    <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={onlyUnfollowed}
+                        onChange={(e) => { setOnlyUnfollowed(e.target.checked); setFollowerPage(1); }}
+                      />
+                      Sadece Takipten Çıkanlar
+                    </label>
+                  </div>
+
+                  <input
+                    className="input"
+                    type="search"
+                    placeholder="Takipçilerde isim veya link ara..."
+                    value={followerSearch}
+                    onChange={(e) => { setFollowerSearch(e.target.value); setFollowerPage(1); }}
+                  />
+
+                  {dbFollowers.length > 0 ? (
+                    <>
+                      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                        {dbFollowers.map((f) => {
+                          const fName = f.name || `id${f.id}`;
+                          const isUnfollowed = f.is_following === false;
+                          return (
+                            <div
+                              key={f.id}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: "10px",
+                                padding: "10px 12px",
+                                borderRadius: "10px",
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <a href={f.url} target="_blank" rel="noreferrer" style={{ fontWeight: 700, fontSize: "12.8px" }}>
+                                  {fName}
+                                </a>
+                                <div style={{ fontSize: "11.5px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                                  {f.screen_name ? `@${f.screen_name}` : `id${f.id}`}
+                                </div>
+                              </div>
+                              {isUnfollowed ? (
+                                <span className="chip chip-danger">Takipten Çıktı • {fmtDate(f.unfollowed_at)}</span>
+                              ) : (
+                                <span className="chip chip-success">Takip Ediyor</span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {dbFollowersTotalPages > 1 && (
+                        <div className="pagination">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={followerPage <= 1}
+                            onClick={() => setFollowerPage((p) => Math.max(1, p - 1))}
+                          >
+                            Önceki
+                          </button>
+                          <span style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                            Sayfa {followerPage} / {dbFollowersTotalPages}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={followerPage >= dbFollowersTotalPages}
+                            onClick={() => setFollowerPage((p) => Math.min(dbFollowersTotalPages, p + 1))}
+                          >
+                            Sonraki
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div style={{ padding: "28px", textAlign: "center", color: "var(--text-3)", background: "var(--bg-elevated)", borderRadius: "10px" }}>
+                      {selectedUser.is_closed
+                        ? "Kapalı profil olduğu için takipçi listesine erişilemiyor."
+                        : "Filtreye uyan kayıt yok."}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {dossierTab === "matrix" && (
+                <>
+                  <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                    VK Anonim API uç nokta erişilebilirlik durumu:
+                  </div>
+                  <div className="matrix-grid">
+                    {[
+                      { ep: "users.get", ok: Boolean(userProfile) },
+                      { ep: "wall.get", ok: !selectedUser.is_closed },
+                      { ep: "users.getFollowers", ok: Boolean(userExtras?.followers && userExtras.followers.accessible !== false && !userExtras.followers.error) },
+                      { ep: "photos.getAll", ok: Boolean(userExtras?.photos && userExtras.photos.accessible !== false && !userExtras.photos.error) },
+                      { ep: "video.get", ok: Boolean(userExtras?.videos && userExtras.videos.accessible !== false && !userExtras.videos.error) },
+                      { ep: "users.getSubscriptions", ok: Boolean(userExtras?.subscriptions && userExtras.subscriptions.accessible !== false && !userExtras.subscriptions.error) },
+                    ].map((m) => (
+                      <div className="matrix-item" key={m.ep}>
+                        <span>{m.ep}</span>
+                        <span className={`chip ${m.ok ? "chip-success" : "chip-danger"}`}>
+                          {m.ok ? "Açık" : "Kısıtlı"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="kv-grid">
+                    <div className="kv">
+                      <span>Fotoğraflar</span>
+                      <strong>
+                        {selectedUser.is_closed
+                          ? "Kısıtlı"
+                          : `${fmt(userExtras?.photos?.total ?? photoEntries.length)} adet`}
+                      </strong>
+                    </div>
+                    <div className="kv">
+                      <span>Videolar</span>
+                      <strong>
+                        {selectedUser.is_closed
+                          ? "Kısıtlı"
+                          : `${fmt(userExtras?.videos?.total ?? videoEntries.length)} adet`}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {photoEntries.length > 0 && (
+                    <div style={{ display: "flex", gap: "7px", flexWrap: "wrap" }}>
+                      {photoEntries.slice(0, 12).map((ph, idx) => (
+                        <a key={`${ph.id}-${idx}`} href={ph.link} target="_blank" rel="noreferrer">
+                          <img
+                            src={ph.url}
+                            alt={ph.text || "Fotoğraf"}
+                            style={{ width: 68, height: 68, objectFit: "cover", borderRadius: 8, border: "1px solid var(--border)" }}
+                          />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+
+                  {videoEntries.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                      <div style={{ fontSize: "12px", fontWeight: 700 }}>Videolar ({videoEntries.length})</div>
+                      {videoEntries.slice(0, 6).map((v, idx) => (
+                        <a key={`${v.id}-${idx}`} href={v.link} target="_blank" rel="noreferrer" className="matrix-item">
+                          <span style={{ fontFamily: "var(--font-sans)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {v.title}
+                          </span>
+                          {v.views != null && <span className="chip chip-muted">{fmt(v.views)}</span>}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+
+                  {subGroupEntries.length > 0 && (
+                    <div>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "7px" }}>
+                        <span style={{ fontSize: "12px", fontWeight: 700 }}>
+                          Takip Edilen Topluluklar ({userExtras?.subscriptions?.groups_total ?? subGroupEntries.length})
+                        </span>
+                        {subGroupEntries.length > 10 && (
+                          <button type="button" className="btn btn-sm" onClick={() => setShowAllSubGroups((v) => !v)}>
+                            {showAllSubGroups ? "İlk 10" : `Tümü (${subGroupEntries.length})`}
                           </button>
                         )}
                       </div>
-
-                      {subGroupEntries.length > 0 ? (
-                        <div style={{ marginTop: "0.25rem" }}>
-                          {(showAllSubGroups ? subGroupEntries : subGroupEntries.slice(0, 10)).map(
-                            (g, i, arr) => (
-                              <span key={`${g.id}-${i}`}>
-                                {i > 0 ? ", " : ""}
-                                <a href={g.url} target="_blank" rel="noopener noreferrer">
-                                  {g.name}
-                                </a>
-                                {g.members_count != null && (
-                                  <span className="muted"> ({fmtNumber(g.members_count)})</span>
-                                )}
-                                {!showAllSubGroups &&
-                                  i === arr.length - 1 &&
-                                  subGroupEntries.length > 10 && <span className="muted">…</span>}
-                              </span>
-                            )
-                          )}
-                        </div>
-                      ) : (
-                        <div className="muted">Takip edilen topluluk yok veya erişilemez</div>
-                      )}
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                        {(showAllSubGroups ? subGroupEntries : subGroupEntries.slice(0, 10)).map((g, i) => (
+                          <a key={`${g.id}-${i}`} href={g.url} target="_blank" rel="noreferrer" className="liker-pill">
+                            <span>{g.name}</span>
+                          </a>
+                        ))}
+                      </div>
                     </div>
-                  </>
-                )}
-              </div>
+                  )}
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </aside>
 
-              <div className="muted" style={{ marginTop: "0.5rem" }}>
-                <strong>Erişilebilen Profil Alanları:</strong>{" "}
-                {fmtFieldText(
-                  userProfile?.accessible_fields,
-                  "Erişilebilen alan listesi mevcut değil"
-                )}
+      {/* ADD SOURCE MODAL */}
+      <div className={`modal-wrap ${addModalOpen ? "open" : ""}`} onClick={closeOverlays}>
+        <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="inspector-head">
+            <div>
+              <h3 style={{ fontSize: "15.5px", fontWeight: 700 }}>
+                {mode === "community" ? "Yeni Topluluk Ekle" : "Yeni Kişi Profili Ekle"}
+              </h3>
+              <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                {mode === "community"
+                  ? "VK üzerinde canlı arayın veya URL / ID girin"
+                  : "Profil URL'si, kullanıcı adı veya sayısal ID girin"}
               </div>
             </div>
+            <button type="button" className="btn btn-icon btn-sm" onClick={closeOverlays}>
+              ✕
+            </button>
+          </div>
 
-            <div style={{ marginTop: "0.75rem" }}>
-              <a href={selectedUser.url} target="_blank" rel="noopener noreferrer">
-                VK Profilini Aç ↗
-              </a>
+          <form onSubmit={handleConfirmAddSource}>
+            <div style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: "12px" }}>
+              <div className="field">
+                <label>
+                  {mode === "community" ? "Topluluk Adı, URL veya ID" : "Profil URL'si, Kullanıcı Adı veya ID"}
+                </label>
+                <input
+                  autoFocus={addModalOpen}
+                  className="input"
+                  style={{ height: "40px" }}
+                  placeholder={
+                    mode === "community"
+                      ? "Örn: habr veya https://vk.ru/gazeta"
+                      : "Örn: durov, id1 veya https://vk.com/durov"
+                  }
+                  value={newRef}
+                  onChange={(e) => setNewRef(e.target.value)}
+                />
+              </div>
+
+              {sourceErr && (
+                <div style={{ padding: "10px 12px", borderRadius: "9px", background: "var(--danger-soft)", border: "1px solid var(--danger-border)", color: "var(--danger)", fontSize: "12px" }}>
+                  {sourceErr}
+                </div>
+              )}
+
+              {mode === "community" && (searchingVk || suggestions.length > 0) && (
+                <div>
+                  <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--text-3)", marginBottom: "6px" }}>
+                    VK Canlı Arama Önerileri
+                  </div>
+                  <div style={{ border: "1px solid var(--border)", borderRadius: "10px", overflow: "hidden", background: "var(--bg-elevated)", maxHeight: "240px", overflowY: "auto" }}>
+                    {searchingVk && (
+                      <div style={{ padding: "12px 14px", fontSize: "12px", color: "var(--text-3)" }}>
+                        VK'da aranıyor...
+                      </div>
+                    )}
+                    {!searchingVk &&
+                      suggestions.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          className="cmd-item"
+                          style={{ borderRadius: 0, borderBottom: "1px solid var(--border)" }}
+                          disabled={addingSource}
+                          onClick={() => void addSourceByRef(c.url)}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+                            <div className="avatar" style={{ width: 30, height: 30, fontSize: "11px", background: getGradient(c.id) }}>
+                              {c.photo ? <img src={c.photo} alt={c.name} /> : getInitials(c.name)}
+                            </div>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 600, color: "var(--text)", display: "flex", alignItems: "center", gap: "4px" }}>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.name}</span>
+                                {c.is_verified && <VerifiedIcon />}
+                              </div>
+                              <div style={{ fontSize: "11px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                                @{c.screen_name || `club${c.id}`}
+                                {c.activity ? ` • ${c.activity}` : ""}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="chip chip-muted">
+                            {c.members_count != null ? `${fmt(c.members_count)} üye` : "+ Ekle"}
+                          </span>
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {mode === "user" && (
+                <div style={{ padding: "11px 13px", borderRadius: "10px", background: "var(--accent-soft)", border: "1px solid var(--accent-border)", fontSize: "12px", color: "var(--text-2)" }}>
+                  VK anonim token ile kişi araması kısıtlı olduğu için doğrudan profil URL'si (
+                  <code style={{ fontFamily: "var(--font-mono)" }}>https://vk.com/durov</code>), kullanıcı adı veya{" "}
+                  <code style={{ fontFamily: "var(--font-mono)" }}>id1</code> formatında ekleme yapılır.
+                </div>
+              )}
             </div>
+
+            <div style={{ padding: "13px 20px", borderTop: "1px solid var(--border)", background: "var(--bg-elevated)", display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+              <button type="button" className="btn" onClick={closeOverlays}>Vazgeç</button>
+              <button type="submit" className="btn btn-primary" disabled={addingSource}>
+                {addingSource ? "Ekleniyor..." : "Ekle & Senkronize Et"}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      {/* COMMAND PALETTE (Cmd+K) */}
+      <div className={`modal-wrap ${cmdOpen ? "open" : ""}`} onClick={closeOverlays}>
+        <div className="modal" style={{ width: "min(560px, 100%)" }} onClick={(e) => e.stopPropagation()}>
+          <div style={{ padding: "14px 16px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", gap: "10px" }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: "var(--text-3)" }}>
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <input
+              autoFocus={cmdOpen}
+              style={{ flex: 1, border: "none", background: "transparent", outline: "none", fontSize: "14px" }}
+              placeholder="Komut çalıştır, sayfaya git veya gönderi ara..."
+              value={cmdQuery}
+              onChange={(e) => setCmdQuery(e.target.value)}
+            />
+            <span className="kbd">ESC</span>
+          </div>
+          <div style={{ padding: "10px", maxHeight: "340px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "2px" }}>
+            {filteredCommands.map((c) => (
+              <button
+                key={c.label}
+                type="button"
+                className="cmd-item"
+                onClick={() => {
+                  closeOverlays();
+                  c.fn();
+                }}
+              >
+                <span>{c.label}</span>
+                <span className="kbd" style={{ marginLeft: 0 }}>{c.kbd}</span>
+              </button>
+            ))}
+            {filteredCommands.length === 0 && (
+              <div style={{ padding: "18px", textAlign: "center", color: "var(--text-3)", fontSize: "12.5px" }}>
+                Eşleşen komut yok.
+              </div>
+            )}
           </div>
         </div>
-      )}
-      </>
-      )}
+      </div>
+
+      {/* TOASTS */}
+      <div className="toasts">
+        {toasts.map((t) => {
+          const dotColor =
+            t.tone === "success"
+              ? "var(--success)"
+              : t.tone === "danger"
+              ? "var(--danger)"
+              : "var(--accent-2)";
+          return (
+            <div className="toast" key={t.id}>
+              <span style={{ width: 8, height: 8, borderRadius: "50%", background: dotColor, flexShrink: 0 }} />
+              <span>{t.message}</span>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

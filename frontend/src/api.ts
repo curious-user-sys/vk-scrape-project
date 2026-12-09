@@ -88,6 +88,23 @@ export const api = {
   },
   getScrapeRuns: (limit = 100) =>
     request<ScrapeRun[]>(`/api/scrape/runs?limit=${limit}`),
+  getScrapeProgress: () =>
+    request<{
+      items?: Record<
+        number,
+        {
+          source_id: number;
+          run_id?: number;
+          status: "queued" | "running" | "completed" | "stopped" | "failed";
+          fetched: number;
+          target: number | null;
+          added: number;
+          updated: number;
+          percent: number;
+          error?: string | null;
+        }
+      >;
+    }>("/api/scrape/progress"),
   getOverview: (source_type?: SourceType) => {
     const qs = source_type ? `?source_type=${source_type}` : "";
     return request<Overview>(`/api/overview${qs}`);
