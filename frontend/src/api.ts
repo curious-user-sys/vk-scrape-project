@@ -92,8 +92,10 @@ export const api = {
     const qs = source_type ? `?source_type=${source_type}` : "";
     return request<Overview>(`/api/overview${qs}`);
   },
-  syncSourceProfile: (id: number) =>
-    request<Source>(`/api/sources/${id}/sync-profile`, { method: "POST" }),
+  syncSourceProfile: (id: number, export_dir?: string) => {
+    const qs = export_dir?.trim() ? `?export_dir=${encodeURIComponent(export_dir.trim())}` : "";
+    return request<Source>(`/api/sources/${id}/sync-profile${qs}`, { method: "POST" });
+  },
   syncSourceFollowers: (id: number) =>
     request<{
       accessible: boolean;
@@ -103,10 +105,14 @@ export const api = {
       sample: FollowerEntry[];
     }>(`/api/sources/${id}/sync-followers`, { method: "POST" }),
   getSources: () => request<Source[]>("/api/sources"),
-  createSource: (input_ref: string, source_type: SourceType = "community") =>
+  createSource: (input_ref: string, source_type: SourceType = "community", export_dir?: string) =>
     request<Source>("/api/sources", {
       method: "POST",
-      body: JSON.stringify({ input_ref, source_type }),
+      body: JSON.stringify({
+        input_ref,
+        source_type,
+        export_dir: export_dir?.trim() || undefined,
+      }),
     }),
   toggleSource: (id: number, is_active: boolean) =>
     request<Source>(`/api/sources/${id}`, {
@@ -115,31 +121,61 @@ export const api = {
     }),
   deleteSource: (id: number) =>
     request<void>(`/api/sources/${id}`, { method: "DELETE" }),
-  triggerScrape: (source_type?: SourceType, limit?: number) => {
-  const qs = new URLSearchParams();
 
-  if (source_type) qs.set("source_type", source_type);
-  if (limit != null) qs.set("limit", String(limit));
 
-  return request<{
-    run_id: number;
-    task_id: string;
-    status: string;
-  }>(`/api/scrape/run?${qs.toString()}`, {
-    method: "POST",
-  });
-},
+
+
+  triggerScrape: (
+    sourceType?: SourceType,
+    options?: {
+      limit?: number;
+      start_date?: string;
+      start_time?: string;
+      end_date?: string;
+      end_time?: string;
+      export_dir?: string;
+    }
+  ) => {
+    const params = new URLSearchParams();
+    if (sourceType) params.set("source_type", sourceType);
+    if (options?.limit) params.set("limit", String(options.limit));
+    if (options?.start_date) params.set("start_date", options.start_date);
+    if (options?.start_time) params.set("start_time", options.start_time);
+    if (options?.end_date) params.set("end_date", options.end_date);
+    if (options?.end_time) params.set("end_time", options.end_time);
+    if (options?.export_dir?.trim()) params.set("export_dir", options.export_dir.trim());
+    return request<{ run_id: number; task_id: string; status: string }>(
+      `/api/scrape/run?${params.toString()}`,
+      { method: "POST" }
+    );
+  },
+
+
+  exportJsonl: (export_dir: string, source_type?: SourceType) => {
+    const params = new URLSearchParams({ export_dir: export_dir.trim() });
+    if (source_type) params.set("source_type", source_type);
+    return request<{
+      export_dir: string;
+      communities: number;
+      users: number;
+      followers: number;
+      posts: number;
+      comments: number;
+    }>(`/api/export/jsonl?${params.toString()}`, { method: "POST" });
+  },
+
+
   getPosts: (params: {
+    source_type?: SourceType;
     q?: string;
     source_id?: string;
-    source_type?: SourceType;
     date_from?: string;
     date_to?: string;
     sort: "asc" | "desc";
-    page: number;
-    page_size: number;
+    page?: number;
+    page_size?: number;
   }) => {
-    const qs = new URLSearchParams();
+  const qs = new URLSearchParams();
     if (params.source_type) qs.set("source_type", params.source_type);
     if (params.q?.trim()) qs.set("q", params.q.trim());
     if (params.source_id) qs.set("source_id", params.source_id);
@@ -338,9 +374,20 @@ getSourceFollowers: (
     }>(`/api/sources/${sourceId}/followers?${qs.toString()}`);
   },
 
-  getPostComments: (postId: number, page = 1, pageSize = 10) =>
-    request<PaginatedComments>(
-      `/api/posts/${postId}/comments?page=${page}&page_size=${pageSize}`
-    ),
+  getPostComments: (
+    postId: number,
+    page = 1,
+    pageSize = 10,
+    export_dir?: string
+  ) => {
+    const qs = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize),
+    });
+    if (export_dir?.trim()) qs.set("export_dir", export_dir.trim());
+    return request<PaginatedComments>(
+      `/api/posts/${postId}/comments?${qs.toString()}`
+    );
+  },
 };
 

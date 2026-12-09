@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.models.vk import Comment, Post, Source, utcnow
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_comments
-
+from app.services.jsonl_exporter import append_comments_jsonl
 
 def list_posts(
     db: Session,
@@ -155,6 +155,7 @@ def sync_comments(
     page: int = 1,
     page_size: int = 10,
     client: VkClient | None = None,
+    export_dir: str | None = None
 ) -> dict:
     """Gönderi yorumlarını VK'dan çeker, DB'ye kaydeder ve sayfalanmış sonucu döner."""
     post = (
@@ -179,6 +180,15 @@ def sync_comments(
 
     added, updated = upsert_comments(db, post.id, fetched["flat_comments"])
     db.commit()
+
+    if export_dir and fetched["flat_comments"]:
+        vk_cids = [c["vk_comment_id"] for c in fetched["flat_comments"]]
+        saved_comments = (
+            db.query(Comment)
+            .filter(Comment.post_id == post.id, Comment.vk_comment_id.in_(vk_cids))
+            .all()
+        )
+        append_comments_jsonl(export_dir, saved_comments, post=post)
 
     current_level = fetched["current_level_count"]
     total_count = fetched["total_count"]

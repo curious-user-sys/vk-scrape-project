@@ -2,43 +2,91 @@
 from app.core.config import settings
 from app.scraper.parsers import parse_comment, parse_post
 from typing import Callable, Iterator
+from datetime import datetime
+
+from datetime import datetime
+from typing import Callable, Iterator
+
+from app.core.config import settings
+from app.scraper.parsers import parse_comment, parse_post
+
 
 def fetch_post_batches(
     client,
     vk_owner_id: int,
-    limit: int = 100,
+    limit: int | None = 100,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[list[dict]]:
-    """Sayfalı olarak en fazla `limit` gönderiyi sayfa (batch) bazında üretir."""
+    """
+    Sayfalı olarak gönderileri batch bazında üretir.
+    - limit verilmişse en fazla `limit` gönderi çeker.
+    - date_from / date_to verilmişse yalnızca o tarih aralığındaki gönderileri üretir
+      ve date_from'dan eski (sabitlenmemiş) ilk gönderide taramayı durdurur.
+    """
     fetched_count = 0
     seen_ids: set[int] = set()
     offset = 0
+    # Tarih modunda sonsuz taramayı önlemek için güvenli üst tavan (taranan sayfa limiti)
+    max_scan_items = 5000
 
-    while fetched_count < limit:
+    while True:
         if should_stop is not None and should_stop():
             break
+        if limit is not None and fetched_count >= limit:
+            break
+        if offset >= max_scan_items:
+            break
 
-        count = min(settings.vk_post_per_page, limit - fetched_count)
-        resp = client.call("wall.get", {"owner_id": vk_owner_id, "offset": offset, "count": count})
+        if limit is not None:
+            count = min(settings.vk_post_per_page, limit - fetched_count)
+        else:
+            count = settings.vk_post_per_page
+
+        resp = client.call(
+            "wall.get",
+            {"owner_id": vk_owner_id, "offset": offset, "count": count},
+        )
         items = resp.get("items") or []
         if not items:
             break
 
         batch: list[dict] = []
+        reached_older_than_start = False
+
         for raw in items:
+            is_pinned = bool(raw.get("is_pinned"))
             parsed = parse_post(raw, vk_owner_id)
             pid = parsed["vk_post_id"]
             if pid in seen_ids:
                 continue
             seen_ids.add(pid)
+
+            pub_at = parsed["published_at"]  # UTC datetime
+
+            # Bitiş tarihinden yeniyse henüz aralığa girmedik, atla
+            if date_to is not None and pub_at > date_to:
+                continue
+
+            # Başlangıç tarihinden eskiyse:
+            # Sabitlenmiş gönderiyse sadece atla; normal gönderiyse taramayı bitir
+            if date_from is not None and pub_at < date_from:
+                if is_pinned:
+                    continue
+                reached_older_than_start = True
+                break
+
             batch.append(parsed)
             fetched_count += 1
-            if fetched_count >= limit:
+            if limit is not None and fetched_count >= limit:
                 break
 
         if batch:
             yield batch
 
+        if reached_older_than_start:
+            break
         if should_stop is not None and should_stop():
             break
 
@@ -46,7 +94,6 @@ def fetch_post_batches(
         total = resp.get("count")
         if len(items) < count or (total is not None and offset >= int(total)):
             break
-
 
 def _merge_comment_entities(
     resp: dict,

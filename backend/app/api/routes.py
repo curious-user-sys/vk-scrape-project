@@ -1,14 +1,11 @@
 # app/api/routes.py
 from datetime import datetime
-import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
-from fastapi import APIRouter
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
-from app.models.vk import ScrapeRun, Source
+from app.models.vk import ScrapeRun
 from app.db.session import SessionLocal, get_db
 from app.exceptions.exceptions import DuplicateSourceError, VkNotFoundError, VkScraperError
 from app.schemas.vk import (
@@ -26,10 +23,9 @@ from app.services import overview as overview_service
 from app.services import posts as posts_service
 from app.services import sources as sources_service
 from app.services import translator
-from app.services.collector import run_collection_bg, celery_app, request_stop_collection
-from app.tasks.source_tasks import sync_user_source_bg
-
-from celery.result import AsyncResult
+from app.services.collector import request_stop_collection
+from app.services.jsonl_exporter import export_all_db_to_jsonl
+from app.tasks.manager import enqueue_collection, enqueue_user_source_sync
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
 
@@ -57,9 +53,9 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
     try:
         if payload.source_type == "user":
             source = sources_service.create_user_source_card(db, input_ref=payload.input_ref)
-            sync_user_source_bg.delay(source.id)
+            enqueue_user_source_sync(source.id)
             return source
-        return sources_service.create_community_source(db, input_ref=payload.input_ref)
+        return sources_service.create_community_source(db, input_ref=payload.input_ref, export_dir=payload.export_dir)
     
     except ValueError as exc:
         db.rollback()
@@ -118,9 +114,9 @@ def list_users_followers(
 
 
 @router.post("/sources/{source_id}/sync-profile", response_model=SourceOut)
-def sync_source_profile(source_id: int, db: Session = Depends(get_db)):
+def sync_source_profile(source_id: int, export_dir: str | None = Query(default=None), db: Session = Depends(get_db)):
     try:
-        return sources_service.sync_user_profile(db, source_id)
+        return sources_service.sync_user_profile(db, source_id, export_dir=export_dir)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -130,26 +126,45 @@ def sync_source_profile(source_id: int, db: Session = Depends(get_db)):
 
 # ---- Toplama İşlemi ----
 
+@router.get("/scrape/progress")
+def get_scrape_progress():
+    return {"items": collector_service.get_scrape_progress()}
+
 @router.get("/collect/status/{task_id}")
 def get_collection_status(task_id: str, db: Session = Depends(get_db)):
     clean_task_id = task_id.strip().strip('"').strip("'")
-    res = AsyncResult(clean_task_id, app=celery_app)
     run = db.query(ScrapeRun).filter(ScrapeRun.task_id == clean_task_id).first()
+
+    if not run:
+        return {
+            "task_id": clean_task_id,
+            "run_id": None,
+            "run_status": None,
+            "stop_requested": False,
+            "state": "PENDING",
+            "ready": False,
+        }
+
+    state_map = {
+        "queued": "PENDING",
+        "running": "STARTED",
+        "completed": "SUCCESS",
+        "partial": "SUCCESS",
+        "failed": "FAILURE",
+    }
+    is_ready = run.status in ("completed", "partial", "failed")
 
     data = {
         "task_id": clean_task_id,
-        "run_id": run.id if run else None,
-        "run_status": run.status if run else None,
-        "stop_requested": run.stop_requested if run else False,
-        "state": res.state,
-        "ready": res.ready(),
+        "run_id": run.id,
+        "run_status": run.status,
+        "stop_requested": bool(run.stop_requested),
+        "state": state_map.get(run.status, "PENDING"),
+        "ready": is_ready,
     }
-    if res.failed():
-        data["error"] = str(res.result)
-    elif res.successful():
-        data["result"] = res.result
+    if run.status == "failed" and run.error_summary:
+        data["error"] = run.error_summary
     return data
-
 
 @router.post("/scrape/stop")
 def stop_collection(
@@ -169,10 +184,25 @@ def stop_collection(
 
 @router.post("/scrape/run")
 def trigger_scrape(
-    limit: int | None = None,
-    source_type: str | None = None,
+    limit: int | None = Query(default=None, ge=1, le=5000),
+    source_type: str | None = Query(default=None, pattern="^(community|user)$"),
+    start_date: str | None = Query(default=None, description="YYYY-MM-DD"),
+    start_time: str | None = Query(default=None, description="HH:MM"),
+    end_date: str | None = Query(default=None, description="YYYY-MM-DD"),
+    end_time: str | None = Query(default=None, description="HH:MM"),
+    export_dir: str | None = Query(default=None, description="JSONL çıktı dizini"),
     db: Session = Depends(get_db),
 ):
+    try:
+        date_from, date_to = collector_service.resolve_date_range(
+            start_date=start_date,
+            start_time=start_time,
+            end_date=end_date,
+            end_time=end_time,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     run = ScrapeRun(
         status="queued",
         source_type=source_type or "all",
@@ -184,22 +214,24 @@ def trigger_scrape(
     db.commit()
     db.refresh(run)
 
-    task = run_collection_bg.delay(
+    task_id = enqueue_collection(
         run_id=run.id,
         limit=limit,
         source_type=source_type,
+        date_from=date_from,
+        date_to=date_to,
+        export_dir=export_dir,
     )
 
-    run.task_id = task.id
+    run.task_id = task_id
     db.commit()
     db.refresh(run)
 
     return {
         "run_id": run.id,
-        "task_id": task.id,
+        "task_id": task_id,
         "status": run.status,
     }
-
 
 @router.get("/scrape/runs", response_model=list[ScrapeRunOut])
 def list_scrape_runs(limit: int = Query(default=20, ge=1, le=100), db: Session = Depends(get_db)):
@@ -248,10 +280,11 @@ def get_post_comments(
     post_id: int,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=50),
+    export_dir: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     try:
-        data = posts_service.sync_comments(db, post_id, page=page, page_size=page_size)
+        data = posts_service.sync_comments(db, post_id, page=page, page_size=page_size, export_dir=export_dir,)
     except (LookupError, VkNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except VkScraperError as exc:
@@ -269,6 +302,21 @@ def translate_post(post_id: int, target: str = Query(default="tr"), db: Session 
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Çeviri başarısız: {exc}") from exc
 
+
+# ---- Tüm verileri jsonl dosyaya yazma ----
+
+@router.post("/export/jsonl")
+def export_db_to_jsonl(
+    export_dir: str = Query(..., min_length=1, description="Örn: /home/emre/Desktop/vk_exports"),
+    source_type: str | None = Query(default=None, pattern="^(community|user)$"),
+    db: Session = Depends(get_db),
+):
+    try:
+        return export_all_db_to_jsonl(db, export_dir=export_dir, source_type=source_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Dizine yazılamadı: {exc}") from exc
 
 # ---- Canlı Topluluk Arama ----
 

@@ -9,6 +9,7 @@ SyncStatus = Literal["pending", "processing", "ready", "failed"]
 class SourceCreate(BaseModel):
     input_ref: str = Field(..., min_length=1, max_length=255, examples=["https://vk.ru/gazeta"])
     source_type: SourceType  = "community"
+    export_dir: str | None = None
 
 class SourceUpdate(BaseModel):
     is_active: bool
@@ -43,7 +44,11 @@ class SourceStreamEvent(BaseModel):
 class ScrapeTriggerRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=1000)
     source_type: Literal["community", "user"] | None = None
-
+    start_date: str | None = None
+    start_time: str | None = None
+    end_date: str | None = None
+    end_time: str | None = None
+    export_dir: str | None = None
 
 class ScrapeRunOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)

@@ -65,7 +65,7 @@ def _fetch_user_media_and_subscriptions(client, user_id: int) -> dict:
     return extras
 
 
-def iter_resolve_user(client, raw_input: str):
+def resolve_user(client, raw_input: str):
     """
     Kullanıcı verisini aşamalı yield eder:
     1) 'card'    -> temel kart bilgileri
@@ -220,14 +220,6 @@ def iter_resolve_user(client, raw_input: str):
         "stage": "extras",
         "data": {**base_card, "profile_data": {**profile_data, "extras": extras}},
     }
-
-
-def resolve_user(client, raw_input: str) -> dict:
-    """Tüm aşamaları tüketip son profil sözlüğünü döner."""
-    latest: dict = {}
-    for event in iter_resolve_user(client, raw_input):
-        latest = event["data"]
-    return latest
 
 
 def fetch_user_subscriptions(

@@ -19,6 +19,26 @@ import "./App.css";
 
 type ThemeMode = "light" | "dark";
 
+type SourceProgress = {
+  source_id: number;
+  run_id?: number;
+  status: "queued" | "running" | "completed" | "stopped" | "failed";
+  fetched: number;
+  target: number;
+  added: number;
+  updated: number;
+  percent: number;
+  error?: string | null;
+};
+
+const PROGRESS_STATUS_LABELS: Record<SourceProgress["status"], string> = {
+  queued: "Sırada bekliyor",
+  running: "Çekiliyor",
+  completed: "Tamamlandı",
+  stopped: "Durduruldu",
+  failed: "Hata",
+};
+
 const getInitialTheme = (): ThemeMode => {
   try {
     const saved = localStorage.getItem("vk_theme");
@@ -42,6 +62,14 @@ const getInitialPostLimit = (): number => {
     // depolama erişimi yoksa varsayılan 100 kullanılır
   }
   return 100;
+};
+
+const getInitialExportDir = (): string => {
+  try {
+    return localStorage.getItem("vk_jsonl_export_dir") || "";
+  } catch {
+    return "";
+  }
 };
 
 const fmtDate = (iso?: string | number | null) => {
@@ -401,6 +429,7 @@ export default function App() {
 
   const [overview, setOverview] = useState<Overview | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
+  const [progressMap, setProgressMap] = useState<Record<number, SourceProgress>>({});
   const [posts, setPosts] = useState<PaginatedPosts | null>(null);
   const [syncingProfileId, setSyncingProfileId] = useState<number | null>(null);
   // const [syncingFollowersId, setSyncingFollowersId] = useState<number | null>(null);
@@ -408,6 +437,41 @@ export default function App() {
   const [engagement, setEngagement] = useState<PostEngagementData | null>(null);
   const [loadingEngagement, setLoadingEngagement] = useState(false);
   const [selectedUser, setSelectedUser] = useState<Source | null>(null);
+
+  const [exportDir, setExportDir] = useState<string>(getInitialExportDir);
+  const [isExportingJsonl, setIsExportingJsonl] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("vk_jsonl_export_dir", exportDir);
+    } catch {
+      // yoksay
+    }
+  }, [exportDir]);
+
+  const handleExportJsonl = async () => {
+    const targetDir = exportDir.trim();
+    if (!targetDir) {
+      setBanner(
+        "Dışa aktarma için önce JSONL klasör yolunu girin (örn: /home/emre/Desktop/vk_exports)."
+      );
+      return;
+    }
+    setBanner(null);
+    setIsExportingJsonl(true);
+    try {
+      const res = await api.exportJsonl(targetDir);
+      setBanner(
+        `DB dışa aktarıldı (${res.export_dir}): ${res.communities} topluluk, ${res.users} kişi, ${res.followers} takipçi, ${res.posts} gönderi, ${res.comments} yorum.`
+      );
+    } catch (err) {
+      setBanner(
+        err instanceof Error ? err.message : "JSONL dışa aktarma başarısız."
+      );
+    } finally {
+      setIsExportingJsonl(false);
+    }
+  };
 
   const [showAllSubGroups, setShowAllSubGroups] = useState(false);
 
@@ -441,6 +505,11 @@ export default function App() {
   }, [hasSyncingSource]);
 
   const [postLimit, setPostLimit] = useState<number>(getInitialPostLimit);
+  const [scrapeMode, setScrapeMode] = useState<"date" | "count" >("date");
+  const [scrapeStartDate, setScrapeStartDate] = useState("");
+  const [scrapeStartTime, setScrapeStartTime] = useState("");
+  const [scrapeEndDate, setScrapeEndDate] = useState("");
+  const [scrapeEndTime, setScrapeEndTime] = useState("");
 
   useEffect(() => {
     try {
@@ -450,17 +519,32 @@ export default function App() {
     }
   }, [postLimit]);
 
-  const handleTriggerScrape = async () => {
+ const handleTriggerScrape = async () => {
   setBanner(null);
-  const safeLimit = Math.min(1000, Math.max(1, Number(postLimit) || 100));
-  setPostLimit(safeLimit);
   try {
-    const res = await api.triggerScrape(activeTab, safeLimit);
+    let res;
+    if (scrapeMode === "date") {
+      if (!scrapeStartDate) {
+        setBanner("Tarih modunda en az başlangıç tarihini seçmelisiniz.");
+        return;
+      }
+      res = await api.triggerScrape(activeTab, {
+        start_date: scrapeStartDate,
+        start_time: scrapeStartTime || undefined,
+        end_date: scrapeEndDate || undefined,
+        end_time: scrapeEndTime || undefined,
+        export_dir: exportDir.trim() || undefined,
+      });
+    } else {
+      const safeLimit = Math.min(1000, Math.max(1, Number(postLimit) || 100));
+      setPostLimit(safeLimit);
+      res = await api.triggerScrape(activeTab, { limit: safeLimit, export_dir: exportDir.trim() || undefined,});
+    }
     setBanner(
-    res.status === "queued"
-    ? `Toplama işlemi başlatıldı. (Run #${res.run_id})`
-    : `Toplama durumu: ${res.status}`
-);
+      res.status === "queued"
+        ? `Toplama işlemi başlatıldı. (Run #${res.run_id})`
+        : `Toplama durumu: ${res.status}`
+    );
     await loadOverviewAndSources();
   } catch (err) {
     setBanner(err instanceof Error ? err.message : "Toplama başlatılamadı.");
@@ -471,7 +555,7 @@ export default function App() {
     setBanner(null);
     setSyncingProfileId(s.id);
     try {
-      const updated = await api.syncSourceProfile(s.id);
+      const updated = await api.syncSourceProfile(s.id, exportDir.trim() || undefined);
       setSources((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       setSelectedUser((prev) => (prev && prev.id === updated.id ? updated : prev));
       setBanner(`"${updated.title}" profili güncellendi.`);
@@ -613,6 +697,32 @@ export default function App() {
     return () => clearInterval(timer);
   }, [overview?.is_running, activeTab, loadOverviewAndSources, loadPosts]);
 
+  useEffect(() => {
+    let cancelled = false;
+
+    const fetchProgress = async () => {
+      try {
+        const res = await fetch("http://127.0.0.1:8000/api/scrape/progress");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && data?.items) {
+          setProgressMap(data.items);
+        }
+      } catch {
+        // ağ hatasını sessiz geç
+      }
+    };
+
+    fetchProgress();
+    if (!overview?.is_running) return () => { cancelled = true; };
+
+    const timer = window.setInterval(fetchProgress, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [overview?.is_running]);
+
   const [commentsOpen, setCommentsOpen] = useState(true);
   const [commentsList, setCommentsList] = useState<BackendCommentItem[]>([]);
   const [commentsPage, setCommentsPage] = useState(1);
@@ -635,7 +745,7 @@ export default function App() {
     setLoadingComments(true);
     setCommentsError(null);
     try {
-      const res = await api.getPostComments(postId, targetPage, 10);
+      const res = await api.getPostComments(postId, targetPage, 10, exportDir.trim() || undefined);
       const size = res.page_size || 10;
       const pages = res.total_count > 0 ? Math.ceil(res.total_count / size) : 1;
       setCommentsTotal(res.total_count);
@@ -756,7 +866,7 @@ const addSourceByRef = async (refValue: string) => {
   setAddingByType((prev) => ({ ...prev, [targetType]: true }));
   setSourceErr(null);
   try {
-    const created = await api.createSource(refValue, targetType);
+    const created = await api.createSource(refValue, targetType, exportDir.trim() || undefined);
     setSources((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
     if (targetType === activeTab) {
       setNewRef("");
@@ -964,81 +1074,271 @@ const addSourceByRef = async (refValue: string) => {
     userExtras?.subscriptions?.groups_items?.length
       ? userExtras.subscriptions.groups_items
       : userExtras?.subscriptions?.groups_sample || [];
-  // const subUserEntries: SubscriptionUserEntry[] =
-  //   userExtras?.subscriptions?.users_items?.length
-  //     ? userExtras.subscriptions.users_items
-  //     : userExtras?.subscriptions?.users_sample || [];
   
   return (
     <div className="container">
-      <header className="header">
-        <div>
-          <h1>VK Veri Toplama Paneli</h1>
-          <p className="muted">VK toplulukları ve kişi profillerini toplama ve inceleme</p>
-        </div>
-        <div className="source-actions">
-          {activeView === "sources" && <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.85rem" }}>
-            <span className="muted">Limit:</span>
-            <input
-              type="number"
-              min={1}
-              max={1000}
-              value={postLimit}
-              disabled={overview?.is_running}
-              onChange={(e) => setPostLimit(Number(e.target.value))}
-              style={{
-                width: 76,
-                padding: "0.45rem 0.5rem",
-                border: "1px solid var(--border-input)",
-                borderRadius: 6,
-                background: "var(--surface)",
-                color: "var(--text)",
-              }}
-            />
-          </label>}
-          <button
-            type="button"
-            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-          >
-            {theme === "dark" ? "Açık Tema" : "Koyu Tema"}
-          </button>
-          <button
-            className={translateEnabled ? "btn-primary" : ""}
-            onClick={handleToggleTranslateSwitch}
-          >
-            {isTranslating
-              ? "Çevriliyor..."
-              : translateEnabled
-              ? "TR Çeviri: Açık"
-              : "TR Çeviri: Kapalı"}
-          </button>
-          {isTranslating && (
-            <button className="btn-danger" onClick={handleCancelTranslation}>
-              Çeviriyi İptal Et
-            </button>
-          )}
-          {activeView === "sources" && <button
-            className="btn-primary"
-            onClick={handleTriggerScrape}
-            disabled={overview?.is_running}
-          >
-            {overview?.is_running
-              ? "Toplama Devam Ediyor..."
-              : activeTab === "community"
-              ? "Aktif Toplulukları Topla"
-              : "Aktif Kişileri Topla"}             
-          </button>}
-          {activeView === "sources" && (
+      <header className="header-modern">
+        {/* 1. Satır: Başlık ve Global Araçlar (Tema / Çeviri) */}
+        <div className="header-top">
+          <div className="header-brand">
+            <h1>VK Veri Toplama Paneli</h1>
+            <p className="muted">VK toplulukları ve kişi profillerini toplama ve inceleme</p>
+          </div>
+
+          <div className="header-utilities">
             <button
               type="button"
-              className="btn-danger"
-              disabled={!overview?.is_running}
-              onClick={handleStopScrape}
+              className={`util-btn ${translateEnabled ? "util-btn-active" : ""}`}
+              onClick={handleToggleTranslateSwitch}
+              title={translateEnabled ? "Türkçe çeviriyi kapat" : "Türkçe çeviriyi aç"}
             >
-              Toplamayı Durdur
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m5 8 6 6" />
+                <path d="m4 14 6-6 2-3" />
+                <path d="M2 5h12" />
+                <path d="M7 2h1" />
+                <path d="m22 22-5-10-5 10" />
+                <path d="M14 18h6" />
+              </svg>
+              <span>
+                {isTranslating
+                  ? "Çevriliyor..."
+                  : translateEnabled
+                  ? "TR Çeviri: Açık"
+                  : "TR Çeviri"}
+              </span>
             </button>
-          )}
+
+            {isTranslating && (
+              <button
+                type="button"
+                className="util-btn btn-danger"
+                onClick={handleCancelTranslation}
+                title="Çeviriyi İptal Et"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M18 6 6 18" />
+                  <path d="m6 6 12 12" />
+                </svg>
+                <span>İptal</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="util-btn icon-only"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              title={theme === "dark" ? "Açık Temaya Geç" : "Koyu Temaya Geç"}
+              aria-label={theme === "dark" ? "Açık Tema" : "Koyu Tema"}
+            >
+              {theme === "dark" ? (
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2" />
+                  <path d="M12 20v2" />
+                  <path d="m4.93 4.93 1.41 1.41" />
+                  <path d="m17.66 17.66 1.41 1.41" />
+                  <path d="M2 12h2" />
+                  <path d="M20 12h2" />
+                  <path d="m6.34 17.66-1.41 1.41" />
+                  <path d="m19.07 4.93-1.41 1.41" />
+                </svg>
+              ) : (
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+              )}
+            </button>
+          </div>
         </div>
+
+        {/* 2. Satır: Toplama Kontrol Çubuğu */}
+        {activeView === "sources" && (
+          <div className="scrape-toolbar">
+            <div className="scrape-controls">
+              {/* Mod Seçici (Segmented Control) */}
+              <div className="mode-pill" role="group" aria-label="Toplama modu">
+                <button
+                  type="button"
+                  className={`mode-pill-btn ${scrapeMode === "date" ? "active" : ""}`}
+                  disabled={overview?.is_running}
+                  onClick={() => setScrapeMode("date")}
+                >
+                  Tarihe Göre Çek
+                </button>
+                <button
+                  type="button"
+                  className={`mode-pill-btn ${scrapeMode === "count" ? "active" : ""}`}
+                  disabled={overview?.is_running}
+                  onClick={() => setScrapeMode("count")}
+                >
+                  Sayıya Göre Çek
+                </button>                
+              </div>
+
+              <div className="toolbar-divider" />
+
+              {/* Seçili Moda Göre Inputlar */}
+              {scrapeMode === "count" ? (
+                <label className="count-input-group">
+                  <span className="muted">Son</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={postLimit}
+                    disabled={overview?.is_running}
+                    onChange={(e) => setPostLimit(Number(e.target.value))}
+                    className="toolbar-input count-input"
+                  />
+                  <span className="muted">gönderi</span>
+                </label>
+              ) : (
+                <div className="date-range-group">
+                  <div className="datetime-pair">
+                    <span className="dt-label">Başlangıç</span>
+                    <input
+                      type="date"
+                      title="Başlangıç tarihi (tek gün için sadece bunu girin)"
+                      value={scrapeStartDate}
+                      disabled={overview?.is_running}
+                      onChange={(e) => setScrapeStartDate(e.target.value)}
+                      className="toolbar-input"
+                    />
+                    <input
+                      type="time"
+                      title="Başlangıç saati (opsiyonel)"
+                      value={scrapeStartTime}
+                      disabled={overview?.is_running}
+                      onChange={(e) => setScrapeStartTime(e.target.value)}
+                      className="toolbar-input time-input"
+                    />
+                  </div>
+
+                  <span className="dt-sep">→</span>
+
+                  <div className="datetime-pair">
+                    <span className="dt-label">Bitiş</span>
+                    <input
+                      type="date"
+                      title="Bitiş tarihi (boş bırakılırsa sadece başlangıç günü çekilir)"
+                      value={scrapeEndDate}
+                      disabled={overview?.is_running}
+                      onChange={(e) => setScrapeEndDate(e.target.value)}
+                      className="toolbar-input"
+                    />
+                    <input
+                      type="time"
+                      title="Bitiş saati (opsiyonel)"
+                      value={scrapeEndTime}
+                      disabled={overview?.is_running}
+                      onChange={(e) => setScrapeEndTime(e.target.value)}
+                      className="toolbar-input time-input"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+            {/* JSONL Klasör Yolu ve DB Dışa Aktarma Satırı */}
+            <div className="export-bar">
+              <div className="export-input-wrap">
+                <svg
+                  className="export-icon"
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+                </svg>
+                <span className="dt-label">JSONL Klasör Yolu:</span>
+                <input
+                  type="text"
+                  className="toolbar-input export-path-input"
+                  placeholder="Opsiyonel kayıt dizini (örn: /home/emre/Desktop/vk_exports)"
+                  title="Dolu bırakılırsa çekilen tüm kaynak, profil, gönderi ve yorumlar bu klasöre .jsonl olarak yazılır"
+                  value={exportDir}
+                  onChange={(e) => setExportDir(e.target.value)}
+                />
+                {exportDir && (
+                  <button
+                    type="button"
+                    className="clear-path-btn"
+                    onClick={() => setExportDir("")}
+                    title="Yolu temizle"
+                    aria-label="JSONL klasör yolunu temizle"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="util-btn export-db-btn"
+                onClick={handleExportJsonl}
+                disabled={isExportingJsonl || !exportDir.trim()}
+                title="Veritabanındaki tüm topluluk, kişi, takipçi, gönderi ve yorumları belirtilen klasöre .jsonl olarak aktar"
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" x2="12" y1="15" y2="3" />
+                </svg>
+                <span>
+                  {isExportingJsonl ? "Aktarılıyor..." : "DB'yi Dışa Aktar"}
+                </span>
+              </button>
+            </div>
+
+            {/* Sağ Aksiyon Butonları */}
+            <div className="scrape-actions">
+              <button
+                type="button"
+                className="btn-primary action-btn"
+                onClick={handleTriggerScrape}
+                disabled={overview?.is_running}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="6 3 20 12 6 21 6 3" />
+                </svg>
+                <span>
+                  {overview?.is_running
+                    ? "Toplanıyor..."
+                    : activeTab === "community"
+                    ? "Toplulukları Topla"
+                    : "Kişileri Topla"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="btn-danger action-btn"
+                disabled={!overview?.is_running}
+                onClick={handleStopScrape}
+                title="Toplamayı Durdur"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                </svg>
+                <span>Durdur</span>
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Topluluk / Kişi Toggle */}
@@ -1243,6 +1543,13 @@ const addSourceByRef = async (refValue: string) => {
                       <a href={s.url} target="_blank" rel="noopener noreferrer">
                         ({s.screen_name || (activeTab === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)})
                       </a>
+                      <span
+                        className={`source-status ${
+                          s.is_active ? "source-status-active" : "source-status-passive"
+                        }`}
+                      >
+                        {s.is_active ? "Aktif" : "Pasif"}
+                      </span>
                     </div>
 
                     <div className="source-meta">
@@ -1282,33 +1589,51 @@ const addSourceByRef = async (refValue: string) => {
                           )}
                         </>
                       )}
-                      {activeTab === "user" && (
+                      
+                    </div>
+                    {progressMap[s.id] && (
+                      <div className="source-progress">
+                        <div className="source-progress-header">
+                          <span>{PROGRESS_STATUS_LABELS[progressMap[s.id].status]}</span>
+                          <span>
+                            {progressMap[s.id].target != null
+                              ? `${progressMap[s.id].fetched} / ${progressMap[s.id].target} (${progressMap[s.id].percent}%)`
+                              : `${progressMap[s.id].fetched} gönderi çekildi`}
+                            {progressMap[s.id].added > 0 ? ` · +${progressMap[s.id].added} yeni` : ""}
+                          </span>
+                        </div>
+                        <div className="source-progress-track">
+                          <div
+                            className={`source-progress-fill source-progress-${progressMap[s.id].status}`}
+                            style={{ width: `${progressMap[s.id].percent}%` }}
+                          />
+                        </div>
+                        {progressMap[s.id].error && (
+                          <div className="source-progress-error">
+                            {progressMap[s.id].error}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="source-actions">
+                  {activeTab === "user" && (
                     <>
                       <button
                         type="button"
                         disabled={syncingProfileId === s.id}
                         onClick={() => handleSyncProfile(s)}
                       >
-                        {syncingProfileId === s.id ? "Profil Güncelleniyor..." : "Profili Güncelle"}
+                        {syncingProfileId === s.id ? "Güncelleniyor..." : "Profili Güncelle"}
                       </button>
-                      {/* <button
-                        type="button"
-                        disabled={syncingFollowersId === s.id}
-                        onClick={() => handleSyncFollowers(s)}
-                      >
-                        {syncingFollowersId === s.id ? "Takipçiler Güncelleniyor..." : "Takipçileri Güncelle"}
-                      </button> */}
+                      <button onClick={() => setSelectedUser(s)}>
+                        Profil & Ek Veriler
+                      </button>
                     </>
-                    )}
-                    </div>
-                  </div>
-                </div>
-                <div className="source-actions">
-                  {activeTab === "user" && (
-                    <button onClick={() => setSelectedUser(s)}>Profil & Ek Veriler</button>
                   )}
                   <button onClick={() => handleToggleSource(s)}>
-                    {s.is_active ? "Aktif" : "Pasif"}
+                    {s.is_active ? "Pasif Et" : "Aktif Et"}
                   </button>
                   <button className="btn-danger" onClick={() => handleDeleteSource(s.id)}>
                     Sil

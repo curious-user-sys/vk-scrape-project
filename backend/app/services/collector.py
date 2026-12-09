@@ -1,6 +1,4 @@
 # app/services/collector.py
-import threading
-
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
@@ -9,22 +7,40 @@ from app.db.session import SessionLocal
 from app.models.vk import Post, ScrapeRun, Source, utcnow
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_post_batches
-from app.core.config import settings
-
-from celery import Celery
-
-celery_app = Celery(
-    "vk_scrape",
-    broker="redis://localhost:6379/0",
-    backend="redis://localhost:6379/1",
+from app.services.jsonl_exporter import (
+    append_posts_jsonl,
+    append_scrape_run_jsonl,
+    append_source_jsonl,
 )
 
+import threading
+from datetime import datetime, time as dt_time, timezone
+from zoneinfo import ZoneInfo
 
-# Aktif tarama oturumunu thread-safe şekilde takip eden global durum
-_active_run_id: int | None = None
-_active_stop_event: threading.Event | None = None
-_state_lock = threading.Lock()
-_bg_stop_event = threading.Event()
+_TR_TZ = ZoneInfo("Europe/Istanbul")
+
+_progress_lock = threading.Lock()
+_source_progress: dict[int, dict] = {}
+
+def _clear_run_progress(run_id: int) -> None:
+    with _progress_lock:
+        to_delete = [
+            sid for sid, info in _source_progress.items()
+            if info.get("run_id") == run_id
+        ]
+        for sid in to_delete:
+            _source_progress.pop(sid, None)
+
+def _set_source_progress(source_id: int, **fields) -> None:
+    with _progress_lock:
+        current = _source_progress.get(source_id, {"source_id": source_id})
+        current.update(fields)
+        _source_progress[source_id] = current
+
+
+def get_scrape_progress() -> dict[int, dict]:
+    with _progress_lock:
+        return {sid: dict(info) for sid, info in _source_progress.items()}
 
 def cleanup_stale_runs(
     reason: str = "Uygulama kapatıldığı için yarım kalan çalışma sonlandırıldı.",
@@ -50,7 +66,25 @@ def cleanup_stale_runs(
                 f"{run.error_summary}\n{reason}".strip() if run.error_summary else reason
             )
 
+        # Yarım kalmış kullanıcı profili senkronizasyonlarını da kapat
+        stale_sources = (
+            db.query(Source)
+            .filter(Source.sync_status.in_(["pending", "processing"]))
+            .all()
+        )
+        for src in stale_sources:
+            src.sync_status = "failed"
+            src.sync_error = reason
+
         db.commit()
+
+        # Bellek içi progress bar durumlarında açık kalanları stopped yap
+        with _progress_lock:
+            for info in _source_progress.values():
+                if info.get("status") in ("running", "queued"):
+                    info["status"] = "stopped"
+                    info["error"] = reason
+
         return len(stale_runs)
     except Exception:
         db.rollback()
@@ -61,7 +95,6 @@ def cleanup_stale_runs(
 def _source_exists(db: Session, source_id: int) -> bool:
     """Kaynağın veritabanında hâlâ mevcut olup olmadığını kontrol eder."""
     return db.query(Source.id).filter(Source.id == source_id).first() is not None
-
 
 def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
     """Son tarama geçmişini en yeniden eskiye doğru döner."""
@@ -86,7 +119,6 @@ def is_collection_running(db: Session, source_type: str | None = None) -> bool:
     if source_type in ("community", "user"):
         q = q.filter(ScrapeRun.source_type == source_type)
     return q.first() is not None
-
 
 def request_stop_collection(
     db: Session,
@@ -122,6 +154,7 @@ def request_stop_collection(
 
     db.commit()
     db.refresh(active_run)
+    _clear_run_progress(active_run.id)
     return {
         "stopped": True,
         "run_id": active_run.id,
@@ -180,14 +213,64 @@ def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[i
 
     return added, updated
 
+def resolve_date_range(
+    start_date: str | None = None,
+    start_time: str | None = None,
+    end_date: str | None = None,
+    end_time: str | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """
+    YYYY-MM-DD ve opsiyonel HH:MM girdilerini UTC (date_from, date_to) aralığına çevirir.
+    - Sadece start_date verilirse o günün tamamını (veya start_time..23:59:59) kapsar.
+    - start_date + end_date verilirse saat girilmezse 00:00:00..23:59:59 alır.
+    """
+    if not start_date and not end_date:
+        return None, None
+
+    if not start_date and end_date:
+        start_date = end_date
+
+    s_date = datetime.strptime(start_date.strip(), "%Y-%m-%d").date()
+    e_date = (
+        datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
+        if end_date and end_date.strip()
+        else s_date
+    )
+
+    if start_time and start_time.strip():
+        parts = [int(p) for p in start_time.strip().split(":")]
+        s_t = dt_time(parts[0], parts[1], parts[2] if len(parts) > 2 else 0)
+    else:
+        s_t = dt_time(0, 0, 0)
+
+    if end_time and end_time.strip():
+        parts = [int(p) for p in end_time.strip().split(":")]
+        e_t = dt_time(parts[0], parts[1], parts[2] if len(parts) > 2 else 59)
+    else:
+        e_t = dt_time(23, 59, 59)
+
+    date_from = datetime.combine(s_date, s_t, tzinfo=_TR_TZ).astimezone(timezone.utc)
+    date_to = datetime.combine(e_date, e_t, tzinfo=_TR_TZ).astimezone(timezone.utc)
+
+    if date_from > date_to:
+        raise ValueError("Başlangıç tarihi/saati, bitiş tarihinden büyük olamaz.")
+
+    return date_from, date_to
+
 def run_collection(
     db: Session,
     run_id: int | None = None,
     limit: int | None = None,
     source_type: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
     client: VkClient | None = None,
+    export_dir: str | None = None,
 ) -> ScrapeRun | None:
-    post_limit = limit or settings.default_post_limit
+
+    is_date_mode = date_from is not None or date_to is not None
+    # Tarih modunda kullanıcı özellikle limit vermediyse tüm aralığı çek (limit=None)
+    post_limit = limit if is_date_mode else (limit or settings.default_post_limit)
     vk_client = client or VkClient()
 
     if run_id is not None:
@@ -221,6 +304,19 @@ def run_collection(
         q = q.filter(Source.source_type == source_type)
     sources = q.all()
 
+    for s in sources:
+        _set_source_progress(
+            s.id,
+            run_id=run.id,
+            status="queued",
+            fetched=0,
+            target=post_limit,
+            added=0,
+            updated=0,
+            percent=0,
+            error=None,
+        )
+
     for source in sources:
         if _is_run_stop_requested(db, run.id):
             was_stopped = True
@@ -235,7 +331,16 @@ def run_collection(
         if source.source_type not in ("user", "community"):
             continue
         if bool(getattr(source, "is_closed", False)):
+            _set_source_progress(source_id, status="failed", error="Kapalı profil")
             continue
+
+        _set_source_progress(source_id, status="running", fetched=0, target=post_limit, percent=0)
+        if export_dir:
+            append_source_jsonl(export_dir, source)
+
+        source_fetched = 0
+        source_added = 0
+        source_updated = 0
 
         try:
             source_stopped = False
@@ -243,8 +348,10 @@ def run_collection(
                 vk_client,
                 source_owner_id,
                 limit=post_limit,
+                date_from=date_from,
+                date_to=date_to,
                 should_stop=lambda rid=run.id: _is_run_stop_requested(db, rid),
-            ):
+            ):  
                 if not _source_exists(db, source_id):
                     db.rollback()
                     source_stopped = True
@@ -252,8 +359,36 @@ def run_collection(
 
                 added, updated = upsert_posts(db, source_id, batch)
                 db.commit()
+
+                if export_dir and batch:
+                    vk_post_ids = [item["vk_post_id"] for item in batch]
+                    persisted_posts = (
+                        db.query(Post)
+                        .filter(Post.source_id == source_id, Post.vk_post_id.in_(vk_post_ids))
+                        .all()
+                    )
+                    append_posts_jsonl(export_dir, persisted_posts, source=source)
+
                 total_added += added
                 total_updated += updated
+                source_fetched += len(batch)
+                source_added += added
+                source_updated += updated
+
+                pct = (
+                    min(100, int((source_fetched / post_limit) * 100))
+                    if post_limit
+                    else 50  # tarih modunda toplam sayı baştan bilinmez
+                )
+                _set_source_progress(
+                    source_id,
+                    status="running",
+                    fetched=source_fetched,
+                    target=post_limit,
+                    added=source_added,
+                    updated=source_updated,
+                    percent=pct,
+                )
 
                 if _is_run_stop_requested(db, run.id):
                     was_stopped = True
@@ -263,6 +398,16 @@ def run_collection(
             if source_stopped or was_stopped:
                 was_stopped = True
                 break
+
+            # Kaynak limit dolmadan bitse bile (ör. toplam 42 postu varsa) %100 tamamlanmış görünür
+            _set_source_progress(
+                source_id,
+                status="completed",
+                fetched=source_fetched,
+                added=source_added,
+                updated=source_updated,
+                percent=100,
+            )           
         except Exception as exc:
             db.rollback()
             errors.append(f"{source_label}: {exc}")
@@ -271,6 +416,8 @@ def run_collection(
         errors.append("Toplama kullanıcı tarafından durduruldu.")
 
     run = db.query(ScrapeRun).filter(ScrapeRun.id == run.id).first()
+   
+
     if run is not None:
         run.finished_at = utcnow()
         run.added_count = total_added
@@ -289,18 +436,31 @@ def run_collection(
         db.commit()
         db.refresh(run)
 
+    if export_dir and run is not None:
+        append_scrape_run_jsonl(export_dir, run)
+    if run is not None:
+        _clear_run_progress(run.id)
     return run
 
-
-@celery_app.task
 def run_collection_bg(
     run_id: int | None = None,
     limit: int | None = None,
     source_type: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    export_dir: str | None = None,
 ) -> None:
     db = SessionLocal()
     try:
-        run_collection(db, run_id=run_id, limit=limit, source_type=source_type)
+        run_collection(
+            db,
+            run_id=run_id,
+            limit=limit,
+            source_type=source_type,
+            date_from=date_from,
+            date_to=date_to,
+            export_dir=export_dir,
+        )
     finally:
         db.close()
         
