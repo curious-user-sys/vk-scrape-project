@@ -16,6 +16,78 @@ from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
+_export_cancel_event = threading.Event()
+
+_EXPORT_PROGRESS_LOCK = threading.Lock()
+_EXPORT_PROGRESS: dict[str, Any] = {
+    "active": False,
+    "metrics": {},
+}
+
+
+def _init_export_progress(totals: dict[str, int], selected: set[str]) -> None:
+    with _EXPORT_PROGRESS_LOCK:
+        metrics: dict[str, dict[str, Any]] = {}
+        for key, total in totals.items():
+            if key not in selected:
+                continue
+            metrics[key] = {
+                "status": "completed" if total == 0 else "pending",
+                "written": 0,
+                "total": total,
+                "percent": 100 if total == 0 else 0,
+            }
+        _EXPORT_PROGRESS["active"] = True
+        _EXPORT_PROGRESS["metrics"] = metrics
+
+
+def _update_export_metric(
+    key: str,
+    *,
+    written: int | None = None,
+    status: str | None = None,
+) -> None:
+    with _EXPORT_PROGRESS_LOCK:
+        info = _EXPORT_PROGRESS["metrics"].get(key)
+        if not info:
+            return
+        if written is not None:
+            info["written"] = written
+            total = int(info.get("total") or 0)
+            info["percent"] = min(100, int((written / total) * 100)) if total > 0 else 100
+        if status is not None:
+            info["status"] = status
+            if status == "completed":
+                info["percent"] = 100
+
+
+def _finish_export_progress(cancelled: bool = False) -> None:
+    with _EXPORT_PROGRESS_LOCK:
+        _EXPORT_PROGRESS["active"] = False
+        if cancelled:
+            for info in _EXPORT_PROGRESS["metrics"].values():
+                if info.get("status") in ("pending", "running"):
+                    info["status"] = "cancelled"
+
+
+def get_export_progress() -> dict[str, Any]:
+    with _EXPORT_PROGRESS_LOCK:
+        return {
+            "active": bool(_EXPORT_PROGRESS.get("active")),
+            "metrics": {k: dict(v) for k, v in _EXPORT_PROGRESS.get("metrics", {}).items()},
+        }
+
+def request_cancel_export() -> None:
+    """Devam eden sunucu tarafı JSONL dışa aktarım döngüsünü durdurur."""
+    _export_cancel_event.set()
+
+
+def reset_export_cancel() -> None:
+    _export_cancel_event.clear()
+
+
+def is_export_cancelled() -> bool:
+    return _export_cancel_event.is_set()
 
 
 def _get_lock(file_path: Path) -> threading.Lock:
@@ -148,7 +220,7 @@ def append_followers_jsonl(
     source: Source,
     followers: Iterable[UserFollower],
 ) -> Path | None:
-    """UserFollower tablosundaki TÜM kolonları followers.jsonl dosyasına yazar."""
+    """UserFollower tablosundaki TÜM kolonları ve takip durum etiketini followers.jsonl dosyasına yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
@@ -161,14 +233,18 @@ def append_followers_jsonl(
         "target_title": source.title,
         "target_url": source.url,
     }
-    rows = [
-        {
-            "record_type": "follower",
-            **target_meta,
-            **_model_to_full_dict(f),
-        }
-        for f in followers
-    ]
+    rows = []
+    for f in followers:
+        is_following = bool(getattr(f, "is_following", True))
+        rows.append(
+            {
+                "record_type": "follower",
+                "status": "following" if is_following else "unfollowed",
+                "status_label": "Takipçi" if is_following else "Takipten Çıktı",
+                **target_meta,
+                **_model_to_full_dict(f),
+            }
+        )
     _append_rows(out_file, rows)
     return out_file
 
@@ -214,74 +290,229 @@ def append_scrape_run_jsonl(
     _append_rows(out_file, [{"record_type": "scrape_run", **_model_to_full_dict(run)}])
     return out_file
 
-
 def export_all_db_to_jsonl(
     db: Session,
-    export_dir: str | os.PathLike[str],
+    *,
+    export_dir: str,
     source_type: str | None = None,
+    source_ids: list[int] | None = None,
+    collections: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Veritabanındaki mevcut tüm kayıtları tek seferde seçilen klasöre .jsonl olarak döker."""
+    """Seçilen koleksiyonları ve (varsa) seçili kaynakların verilerini metrik bazlı ilerleme ile JSONL'e yazar."""
+    from sqlalchemy import func
+
+    reset_export_cancel()
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
-        raise ValueError("Geçerli bir export_dir yolu belirtilmelidir.")
+        raise ValueError("Geçerli bir dışa aktarım klasörü belirtilmedi.")
 
-    src_q = db.query(Source)
+    selected = set(collections or ["communities", "users", "posts", "comments", "followers"])
+    counts = {
+        "communities": 0,
+        "users": 0,
+        "followers": 0,
+        "posts": 0,
+        "comments": 0,
+    }
+    cancelled = False
+
+    sources_q = db.query(Source)
     if source_type in ("community", "user"):
-        src_q = src_q.filter(Source.source_type == source_type)
-    sources = src_q.order_by(Source.id.asc()).all()
+        sources_q = sources_q.filter(Source.source_type == source_type)
+    if source_ids:
+        sources_q = sources_q.filter(Source.id.in_(source_ids))
 
-    communities_count = 0
-    users_count = 0
-    followers_count = 0
-    posts_count = 0
-    comments_count = 0
+    all_sources = sources_q.all()
+    sources_map = {s.id: s for s in all_sources}
+    filtered_source_ids = list(sources_map.keys())
+    has_filter = bool(source_ids or source_type)
 
-    for src in sources:
-        append_source_jsonl(base_dir, src)
-        if src.source_type == "user":
-            users_count += 1
-            f_rows = (
-                db.query(UserFollower)
-                .filter(UserFollower.source_id == src.id)
-                .order_by(UserFollower.id.asc())
-                .all()
+    user_sources = [s for s in all_sources if s.source_type == "user"]
+    comm_sources = [s for s in all_sources if s.source_type != "user"]
+
+    # Her seçili metrik için başlangıç toplamlarını hesapla
+    totals = {
+        "users": len(user_sources),
+        "communities": len(comm_sources),
+        "followers": 0,
+        "posts": 0,
+        "comments": 0,
+    }
+    if "followers" in selected and (filtered_source_ids or not has_filter):
+        fq = db.query(func.count(UserFollower.id))
+        if has_filter:
+            fq = fq.filter(UserFollower.source_id.in_(filtered_source_ids))
+        totals["followers"] = int(fq.scalar() or 0)
+
+    if "posts" in selected and (filtered_source_ids or not has_filter):
+        pq = db.query(func.count(Post.id))
+        if has_filter:
+            pq = pq.filter(Post.source_id.in_(filtered_source_ids))
+        totals["posts"] = int(pq.scalar() or 0)
+
+    if "comments" in selected and (filtered_source_ids or not has_filter):
+        cq = db.query(func.count(Comment.id))
+        if has_filter:
+            cq = cq.join(Post, Comment.post_id == Post.id).filter(Post.source_id.in_(filtered_source_ids))
+        totals["comments"] = int(cq.scalar() or 0)
+
+    _init_export_progress(totals, selected)
+
+    try:
+        # 1) Kullanıcılar (users.jsonl)
+        if "users" in selected and not is_export_cancelled():
+            _update_export_metric("users", status="running")
+            out_file = base_dir / "users.jsonl"
+            out_file.unlink(missing_ok=True)
+            rows = [{"record_type": "user", **_model_to_full_dict(s)} for s in user_sources]
+            _append_rows(out_file, rows)
+            counts["users"] = len(rows)
+            _update_export_metric("users", written=len(rows), status="completed")
+
+        # 2) Topluluklar (communities.jsonl)
+        if "communities" in selected and not is_export_cancelled():
+            _update_export_metric("communities", status="running")
+            out_file = base_dir / "communities.jsonl"
+            out_file.unlink(missing_ok=True)
+            rows = [{"record_type": "community", **_model_to_full_dict(s)} for s in comm_sources]
+            _append_rows(out_file, rows)
+            counts["communities"] = len(rows)
+            _update_export_metric("communities", written=len(rows), status="completed")
+
+        # 3) Takipçiler ve Takipten Çıkanlar (followers.jsonl)
+        if "followers" in selected and not is_export_cancelled():
+            _update_export_metric("followers", status="running")
+            out_file = base_dir / "followers.jsonl"
+            out_file.unlink(missing_ok=True)
+
+            if filtered_source_ids or not has_filter:
+                f_q = db.query(UserFollower)
+                if has_filter:
+                    f_q = f_q.filter(UserFollower.source_id.in_(filtered_source_ids))
+
+                buffer: list[dict[str, Any]] = []
+                for f in f_q.yield_per(5000):
+                    if is_export_cancelled():
+                        cancelled = True
+                        break
+                    src = sources_map.get(f.source_id)
+                    is_following = bool(getattr(f, "is_following", True))
+                    buffer.append(
+                        {
+                            "record_type": "follower",
+                            "status": "following" if is_following else "unfollowed",
+                            "status_label": "Takipçi" if is_following else "Takipten Çıktı",
+                            "target_source_id": f.source_id,
+                            "target_vk_owner_id": src.vk_owner_id if src else None,
+                            "target_screen_name": src.screen_name if src else None,
+                            "target_title": src.title if src else None,
+                            "target_url": src.url if src else None,
+                            **_model_to_full_dict(f),
+                        }
+                    )
+                    if len(buffer) >= 5000:
+                        _append_rows(out_file, buffer)
+                        counts["followers"] += len(buffer)
+                        buffer.clear()
+                        _update_export_metric("followers", written=counts["followers"], status="running")
+
+                if buffer and not cancelled:
+                    _append_rows(out_file, buffer)
+                    counts["followers"] += len(buffer)
+
+            _update_export_metric(
+                "followers",
+                written=counts["followers"],
+                status="cancelled" if cancelled else "completed",
             )
-            if f_rows:
-                append_followers_jsonl(base_dir, src, f_rows)
-                followers_count += len(f_rows)
-        else:
-            communities_count += 1
 
-        post_rows = (
-            db.query(Post)
-            .filter(Post.source_id == src.id)
-            .order_by(Post.id.asc())
-            .all()
-        )
-        if post_rows:
-            append_posts_jsonl(base_dir, post_rows, source=src)
-            posts_count += len(post_rows)
+        # 4) Gönderiler (posts.jsonl)
+        if "posts" in selected and not cancelled and not is_export_cancelled():
+            _update_export_metric("posts", status="running")
+            out_file = base_dir / "posts.jsonl"
+            out_file.unlink(missing_ok=True)
 
-            post_ids = [p.id for p in post_rows]
-            post_map = {p.id: p for p in post_rows}
-            comment_rows = (
-                db.query(Comment)
-                .filter(Comment.post_id.in_(post_ids))
-                .order_by(Comment.id.asc())
-                .all()
+            if filtered_source_ids or not has_filter:
+                p_q = db.query(Post)
+                if has_filter:
+                    p_q = p_q.filter(Post.source_id.in_(filtered_source_ids))
+
+                buffer = []
+                for p in p_q.yield_per(2000):
+                    if is_export_cancelled():
+                        cancelled = True
+                        break
+                    src = sources_map.get(p.source_id)
+                    buffer.append(
+                        {
+                            "record_type": "post",
+                            **_source_context(src),
+                            **_model_to_full_dict(p),
+                        }
+                    )
+                    if len(buffer) >= 2000:
+                        _append_rows(out_file, buffer)
+                        counts["posts"] += len(buffer)
+                        buffer.clear()
+                        _update_export_metric("posts", written=counts["posts"], status="running")
+
+                if buffer and not cancelled:
+                    _append_rows(out_file, buffer)
+                    counts["posts"] += len(buffer)
+
+            _update_export_metric(
+                "posts",
+                written=counts["posts"],
+                status="cancelled" if cancelled else "completed",
             )
-            for cm in comment_rows:
-                p_obj = post_map.get(cm.post_id)
-                if p_obj is not None:
-                    p_obj.source = src
-                append_comments_jsonl(base_dir, [cm], post=p_obj)
-                comments_count += 1
+
+        # 5) Yorumlar (comments.jsonl)
+        if "comments" in selected and not cancelled and not is_export_cancelled():
+            _update_export_metric("comments", status="running")
+            out_file = base_dir / "comments.jsonl"
+            out_file.unlink(missing_ok=True)
+
+            if filtered_source_ids or not has_filter:
+                c_q = db.query(Comment).options(joinedload(Comment.post))
+                if has_filter:
+                    c_q = c_q.join(Post).filter(Post.source_id.in_(filtered_source_ids))
+
+                buffer = []
+                for c in c_q.yield_per(2000):
+                    if is_export_cancelled():
+                        cancelled = True
+                        break
+                    p = getattr(c, "post", None)
+                    src = sources_map.get(p.source_id) if p is not None else None
+                    buffer.append(
+                        {
+                            "record_type": "comment",
+                            "vk_post_id": p.vk_post_id if p is not None else None,
+                            "post_url": p.url if p is not None else None,
+                            **_source_context(src),
+                            **_model_to_full_dict(c),
+                        }
+                    )
+                    if len(buffer) >= 2000:
+                        _append_rows(out_file, buffer)
+                        counts["comments"] += len(buffer)
+                        buffer.clear()
+                        _update_export_metric("comments", written=counts["comments"], status="running")
+
+                if buffer and not cancelled:
+                    _append_rows(out_file, buffer)
+                    counts["comments"] += len(buffer)
+
+            _update_export_metric(
+                "comments",
+                written=counts["comments"],
+                status="cancelled" if cancelled else "completed",
+            )
+    finally:
+        _finish_export_progress(cancelled=cancelled or is_export_cancelled())
 
     return {
         "export_dir": str(base_dir),
-        "communities": communities_count,
-        "users": users_count,
-        "followers": followers_count,
-        "posts": posts_count,
-        "comments": comments_count,
+        "cancelled": cancelled or is_export_cancelled(),
+        **counts,
     }

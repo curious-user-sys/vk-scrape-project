@@ -1,15 +1,24 @@
 # app/tasks/manager.py
 import asyncio
+from datetime import datetime
 import logging
+import threading
 from typing import Any, Callable
 
 from sqlalchemy.exc import IntegrityError
 
 from app.db.session import SessionLocal
 from app.services import collector as collector_service
+from app.services import posts as posts_service
 from app.services import sources as sources_service
 
-from datetime import datetime
+logger = logging.getLogger(__name__)
+
+_comment_worker_lock = threading.Lock()
+_comment_worker_active = False
+_comment_worker_rerun_needed = False
+_latest_comment_sync_args: dict[str, Any] = {}
+
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +58,7 @@ class AsyncTaskManager:
                 self.queue.task_done()
 
 
-task_manager = AsyncTaskManager(worker_count=5)
+task_manager = AsyncTaskManager(worker_count=12)
 
 
 def _run_collection_job(
@@ -83,6 +92,70 @@ def _sync_user_source_job(source_id: int,export_dir: str | None = None) -> None:
     finally:
         db.close()
 
+def _sync_missing_comments_job() -> None:
+    global _comment_worker_active, _comment_worker_rerun_needed
+
+    while True:
+        with _comment_worker_lock:
+            _comment_worker_rerun_needed = False
+            params = dict(_latest_comment_sync_args)
+
+        source_type = params.get("source_type")
+        export_dir = params.get("export_dir")
+        run_id = params.get("run_id")
+
+        db = SessionLocal()
+        try:
+            stop_fn = (
+                (lambda rid=run_id: collector_service._is_run_stop_requested(db, rid))
+                if run_id is not None
+                else None
+            )
+            res = posts_service.sync_missing_comments_batch(
+                db,
+                source_type=source_type,
+                export_dir=export_dir,
+                max_workers=6,
+                should_stop=stop_fn,
+            )
+            if res["posts_processed"] > 0:
+                logger.info(
+                    "Otomatik yorum işçisi tamamlandı: %s gönderi, +%s yeni, %s güncel yorum.",
+                    res["posts_processed"],
+                    res["added"],
+                    res["updated"],
+                )
+        except Exception:
+            logger.exception("Otomatik yorum senkronizasyonu sırasında hata oluştu")
+        finally:
+            db.close()
+
+        with _comment_worker_lock:
+            if not _comment_worker_rerun_needed:
+                _comment_worker_active = False
+                break
+
+
+def enqueue_missing_comments_sync(
+    source_type: str | None = None,
+    export_dir: str | None = None,
+    run_id: int | None = None,
+) -> None:
+    """Yorumu eksik/çekilmemiş gönderiler için ayrı arka plan işçisini tetikler."""
+    global _comment_worker_active, _comment_worker_rerun_needed, _latest_comment_sync_args
+
+    with _comment_worker_lock:
+        _latest_comment_sync_args = {
+            "source_type": source_type,
+            "export_dir": export_dir,
+            "run_id": run_id,
+        }
+        if _comment_worker_active:
+            _comment_worker_rerun_needed = True
+            return
+        _comment_worker_active = True
+
+    task_manager.enqueue(_sync_missing_comments_job)
 
 def enqueue_collection(
     run_id: int | None = None,

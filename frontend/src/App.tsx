@@ -27,7 +27,7 @@ import "./App.css";
 
 type ThemeMode = "light" | "dark";
 type WorkspaceView = "dashboard" | "explorer" | "sources" | "collector" | "export";
-type DossierTab = "overview" | "followers" | "matrix";
+type DetaylarıTab = "overview" | "followers" | "matrix";
 type JsonlTab = "posts" | "comments" | "users" | "followers";
 type ExplorerSort = "newest" | "oldest" | "likes" | "views";
 type CollectorScope = "community" | "user" | "all";
@@ -561,7 +561,7 @@ export default function App() {
   const [loadingComments, setLoadingComments] = useState(false);
   const [commentsError, setCommentsError] = useState<string | null>(null);
 
-  // Toplama Stüdyosu ayarları
+// Toplama Stüdyosu ayarları
   const [colScope, setColScope] = useState<CollectorScope>("community");
   const [colLimit, setColLimit] = useState<number>(getInitialPostLimit);
   const [colStartDate, setColStartDate] = useState("");
@@ -580,6 +580,72 @@ export default function App() {
     comments: true,
     followers: true,
   });
+  const [exportSourceId, setExportSourceId] = useState<number | "all">("all");
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  const [exportProgress, setExportProgress] = useState<
+    Record<
+      string,
+      {
+        status: "pending" | "running" | "completed" | "cancelled";
+        written: number;
+        total: number;
+        percent: number;
+      }
+    >
+  >({});
+
+  useEffect(() => {
+    if (!isExportingJsonl) return;
+    let cancelled = false;
+
+    const poll = async () => {
+      try {
+        const res = await api.getExportProgress();
+        if (!cancelled && res?.metrics) {
+          setExportProgress(res.metrics);
+        }
+      } catch {
+        // sessiz geç
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(poll, 500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isExportingJsonl]);
+  
+  const [exportStats, setExportStats] = useState({
+    communities: 0,
+    users: 0,
+    posts: 0,
+    comments: 0,
+    followers: 0,
+  });
+
+  useEffect(() => {
+    if (view !== "export") return;
+    let cancelled = false;
+    api
+      .getExportStats(exportSourceId === "all" ? undefined : exportSourceId)
+      .then((stats) => {
+        if (!cancelled) setExportStats(stats);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [view, exportSourceId]);
+
+  const handleCancelExport = async () => {
+    exportAbortRef.current?.abort();
+    await api.cancelExportJsonl().catch(() => {});
+    setIsExportingJsonl(false);
+    toast("Dışa aktarım iptal edildi.", "danger");
+  };
 
   // Çeviri
   const [translateEnabled, setTranslateEnabled] = useState(false);
@@ -587,9 +653,9 @@ export default function App() {
   const [isTranslating, setIsTranslating] = useState(false);
   const cancelTranslationRef = useRef(false);
 
-  // Overlays: Dossier Drawer, Add Source Modal, Command Palette
+  // Overlays: Detayları Drawer, Add Source Modal, Command Palette
   const [selectedUser, setSelectedUser] = useState<Source | null>(null);
-  const [dossierTab, setDossierTab] = useState<DossierTab>("overview");
+  const [DetaylarıTab, setDetaylarıTab] = useState<DetaylarıTab>("overview");
   const [showEmptyFields, setShowEmptyFields] = useState(false);
   const [showAllProfileFields, setShowAllProfileFields] = useState(false);
   const [showAllSubGroups, setShowAllSubGroups] = useState(false);
@@ -934,14 +1000,14 @@ export default function App() {
     }
   }, [view, explorerPosts, selectedPostId, openPostDetail]);
 
-  // Dossier takipçi sorgusu
+  // Detayları takipçi sorgusu
   useEffect(() => {
-    setDossierTab("overview");
+    setDetaylarıTab("overview");
     setFollowerSearch("");
     setOnlyUnfollowed(false);
     setFollowerPage(1);
     setShowAllSubGroups(false);
-    setShowAllProfileFields(false);
+    setShowAllProfileFields(true);
   }, [selectedUser?.id]);
 
   useEffect(() => {
@@ -1149,17 +1215,40 @@ export default function App() {
       toast("Lütfen önce hedef klasör (export_dir) girin.", "danger");
       return;
     }
+    const selectedCols = (Object.keys(exportChecks) as ExportKey[]).filter((k) => exportChecks[k]);
+    if (selectedCols.length === 0) {
+      toast("Lütfen en az bir koleksiyon seçin.", "danger");
+      return;
+    }
+
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExportProgress({});
     setIsExportingJsonl(true);
+
     try {
-      const res = await api.exportJsonl(dir);
-      appendLog(
-        "ok",
-        `JSONL dışa aktarım tamamlandı (${res.export_dir}): ${res.posts} gönderi, ${res.comments} yorum, ${res.followers} takipçi.`
-      );
-      toast(`Dışa aktarım tamamlandı: ${res.export_dir}`, "success");
+      const res = await api.exportJsonl(dir, {
+        source_ids: exportSourceId === "all" ? undefined : [exportSourceId],
+        collections: selectedCols,
+        signal: controller.signal,
+      });
+      if (res.cancelled) {
+        appendLog("warn", `JSONL dışa aktarım durduruldu (${res.export_dir}).`);
+      } else {
+        appendLog(
+          "ok",
+          `JSONL dışa aktarım tamamlandı (${res.export_dir}): ${res.posts} gönderi, ${res.comments} yorum, ${res.followers} takipçi.`
+        );
+        toast(`Dışa aktarım tamamlandı: ${res.export_dir}`, "success");
+      }
     } catch (err) {
-      toast(err instanceof Error ? err.message : "JSONL dışa aktarma başarısız.", "danger");
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        toast(err instanceof Error ? err.message : "JSONL dışa aktarma başarısız.", "danger");
+      }
     } finally {
+      exportAbortRef.current = null;
+      const finalProg = await api.getExportProgress().catch(() => null);
+      if (finalProg?.metrics) setExportProgress(finalProg.metrics);
       setIsExportingJsonl(false);
     }
   };
@@ -1280,27 +1369,31 @@ export default function App() {
   }, [scrapeRuns, visibleSources, users, mode, translateEnabled, translations]);
 
   // JSONL Studio satır & önizleme verileri
-  const exportMeta = useMemo(() => {
-    const totalPostsCount = overview?.total_posts ?? posts?.total ?? 0;
-    return [
-      { k: "communities" as ExportKey, label: "Topluluklar", file: "communities.jsonl", rows: communities.length, kb: Math.max(1, communities.length * 4) },
-      { k: "users" as ExportKey, label: "Kişi Profilleri", file: "users.jsonl", rows: users.length, kb: Math.max(1, users.length * 10) },
-      { k: "posts" as ExportKey, label: "Gönderiler", file: "posts.jsonl", rows: totalPostsCount, kb: Math.max(2, totalPostsCount * 2) },
-      { k: "comments" as ExportKey, label: "Yorumlar & Yanıtlar", file: "comments.jsonl", rows: commentsTotal ?? 0, kb: Math.max(1, (commentsTotal ?? 0) * 1) },
-      { k: "followers" as ExportKey, label: "Takipçi Geçmişi", file: "followers.jsonl", rows: dbFollowersTotal, kb: Math.max(1, Math.round(dbFollowersTotal * 0.4)) },
-    ];
-  }, [communities.length, users.length, overview?.total_posts, posts?.total, commentsTotal, dbFollowersTotal]);
+
+const exportMeta = useMemo(
+    () => [
+      { k: "communities" as ExportKey, label: "Topluluklar", file: "communities.jsonl", rows: exportStats.communities, kb: 0.9 },
+      { k: "users" as ExportKey, label: "Kişi Profilleri", file: "users.jsonl", rows: exportStats.users, kb: 1.2 },
+      { k: "posts" as ExportKey, label: "Gönderiler", file: "posts.jsonl", rows: exportStats.posts, kb: 1.8 },
+      { k: "comments" as ExportKey, label: "Yorumlar & Yanıtlar", file: "comments.jsonl", rows: exportStats.comments, kb: 0.65 },
+      { k: "followers" as ExportKey, label: "Takipçiler", file: "followers.jsonl", rows: exportStats.followers, kb: 0.42 },
+    ],
+    [exportStats]
+  );
 
   const exportTotals = useMemo(() => {
     let rows = 0;
-    let kb = 0;
+    let totalKb = 0;
     for (const m of exportMeta) {
       if (exportChecks[m.k]) {
         rows += m.rows;
-        kb += m.kb;
+        totalKb += m.rows * (Number.isFinite(m.kb) ? m.kb : 0);
       }
     }
-    return { rows, mb: (kb / 1024).toFixed(2) };
+    return {
+      rows,
+      mb: (totalKb / 1024).toFixed(2),
+    };
   }, [exportMeta, exportChecks]);
 
   const jsonlPreviewText = useMemo(() => {
@@ -1395,7 +1488,7 @@ export default function App() {
     (c) => !cmdQuery.trim() || c.label.toLowerCase().includes(cmdQuery.trim().toLowerCase())
   );
 
-  // Kişi Dossier türetilmiş verileri
+  // Kişi Detayları türetilmiş verileri
   const userProfile = selectedUser?.profile_data ?? null;
   const userExtras = userProfile?.extras ?? null;
   const getListEntries = <T,>(block?: { items?: T[]; sample?: T[] } | null): T[] => {
@@ -1818,7 +1911,7 @@ export default function App() {
                     <div>
                       <div className="chart-title">Veri Toplama & Etkileşim Trendi</div>
                       <div className="chart-sub">
-                        Son 7 günde çekilen gönderi hacmi ve ortalama görüntülenme (noktaların üzerine gelin)
+                        Son 7 günde çekilen gönderi hacmi ve ortalama görüntülenme
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: "6px" }}>
@@ -2285,11 +2378,11 @@ export default function App() {
                           )}
                         </div>
 
-                        {/* Yorumlar & Alt Yanıtlar */}
+                        {/* Yorumlar */}
                         <div>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "9px" }}>
                             <span style={{ fontSize: "13px", fontWeight: 700 }}>
-                              Yorumlar & Alt Yanıtlar ({fmt(commentsTotal ?? selectedPost.comments_count)})
+                              Yorumlar ({fmt(commentsTotal ?? selectedPost.comments_count)})
                             </span>
                             <button
                               type="button"
@@ -2390,7 +2483,7 @@ export default function App() {
                     {mode === "community" ? "Takip Edilen Topluluklar" : "Takip Edilen Kişi Profilleri"}
                   </h2>
                   <p style={{ fontSize: "12.5px", color: "var(--text-3)" }}>
-                    Aktif kaynaklar zamanlı ve manuel toplamalara dahil edilir. Kişi profillerinde Dossier çekmecesiyle kapalı/açık erişim matrisi ve takipten çıkanlar izlenebilir.
+                    Aktif kaynaklar zamanlı ve manuel toplamalara dahil edilir. Kişi profillerinde Detayları çekmecesiyle kapalı/açık erişim matrisi ve takipten çıkanlar izlenebilir.
                   </p>
                 </div>
                 <div style={{ display: "flex", gap: "8px" }}>
@@ -2531,7 +2624,7 @@ export default function App() {
                                 style={{ flex: 1 }}
                                 onClick={() => setSelectedUser(s)}
                               >
-                                Profil Dossier & Takipçiler
+                                Profil Detayları & Takipçiler
                               </button>
                               <button
                                 type="button"
@@ -2813,8 +2906,14 @@ export default function App() {
           {/* VIEW 5: JSONL EXPORT STUDIO */}
           {view === "export" && (
             <section className="view-panel">
-              <div className="studio-grid">
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+              <div
+                className="studio-grid"
+                style={{
+                  gridTemplateColumns: "minmax(340px, 410px) minmax(0, 1fr)",
+                  alignItems: "stretch",
+                }}
+              >
+                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "14px", minWidth: 0 }}>
                   <div>
                     <div className="chart-title">JSONL Dışa Aktarım Stüdyosu</div>
                     <div className="chart-sub">
@@ -2832,30 +2931,108 @@ export default function App() {
                     />
                   </div>
 
+                  <div className="field">
+                    <label>Hedef Kaynak / Kişi Filtresi</label>
+                    <select
+                      className="input"
+                      value={exportSourceId}
+                      onChange={(e) =>
+                        setExportSourceId(e.target.value === "all" ? "all" : Number(e.target.value))
+                      }
+                    >
+                      <option value="all">Tüm Kayıtlı Kaynaklar</option>
+                      {sources.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.title} ({s.source_type === "user" ? "Kişi" : "Topluluk"})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                     {exportMeta.map((m) => {
                       const on = exportChecks[m.k];
+                      const prog = exportProgress[m.k];
                       return (
                         <div
                           key={m.k}
                           className={`check-card ${on ? "checked" : ""}`}
+                          style={{ flexDirection: "column", alignItems: "stretch", gap: "8px" }}
                           onClick={() => setExportChecks((prev) => ({ ...prev, [m.k]: !prev[m.k] }))}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                            <input
-                              type="checkbox"
-                              checked={on}
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={() => setExportChecks((prev) => ({ ...prev, [m.k]: !prev[m.k] }))}
-                            />
-                            <div>
-                              <div style={{ fontWeight: 600, fontSize: "12.8px" }}>{m.label}</div>
-                              <div style={{ fontSize: "11px", fontFamily: "var(--font-mono)", color: "var(--text-3)" }}>
-                                {m.file}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={on}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={() => setExportChecks((prev) => ({ ...prev, [m.k]: !prev[m.k] }))}
+                              />
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontWeight: 600, fontSize: "12.8px" }}>{m.label}</div>
+                                <div style={{ fontSize: "11px", fontFamily: "var(--font-mono)", color: "var(--text-3)" }}>
+                                  {m.file}
+                                </div>
                               </div>
                             </div>
+                            <span className="chip chip-muted" style={{ flexShrink: 0 }}>{fmt(m.rows)} satır</span>
                           </div>
-                          <span className="chip chip-muted">{fmt(m.rows)} satır</span>
+
+                          {prog && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  fontSize: "11px",
+                                  fontFamily: "var(--font-mono)",
+                                  color:
+                                    prog.status === "completed"
+                                      ? "var(--accent, #22c55e)"
+                                      : prog.status === "cancelled"
+                                      ? "#f87171"
+                                      : "var(--text-3)",
+                                }}
+                              >
+                                <span>
+                                  {prog.status === "completed"
+                                    ? "Tamamlandı"
+                                    : prog.status === "running"
+                                    ? "Yazılıyor..."
+                                    : prog.status === "cancelled"
+                                    ? "İptal edildi"
+                                    : "Bekliyor"}
+                                </span>
+                                <span>
+                                  {fmt(prog.written)} / {fmt(prog.total)} (%{prog.percent})
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  height: "6px",
+                                  width: "100%",
+                                  borderRadius: "999px",
+                                  background: "rgba(255,255,255,0.08)",
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    height: "100%",
+                                    width: `${prog.percent}%`,
+                                    borderRadius: "999px",
+                                    background:
+                                      prog.status === "completed"
+                                        ? "#22c55e"
+                                        : prog.status === "cancelled"
+                                        ? "#ef4444"
+                                        : "#6366f1",
+                                    transition: "width 0.25s ease",
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -2882,6 +3059,18 @@ export default function App() {
                       </svg>
                       {isExportingJsonl ? "Aktarılıyor..." : "Sunucuya Dışa Aktar"}
                     </button>
+
+                    {isExportingJsonl && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ borderColor: "rgba(239, 68, 68, 0.45)", color: "#f87171" }}
+                        onClick={() => void handleCancelExport()}
+                      >
+                        İptal Et
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       className="btn"
@@ -2901,15 +3090,25 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <div>
+                <div
+                  className="card"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "10px",
+                    minWidth: 0,
+                    overflow: "hidden",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                    <div style={{ minWidth: 0 }}>
                       <div className="chart-title">Canlı JSONL Önizleyici</div>
                       <div className="chart-sub">Dosya bazlı çıktı şemasını inceleyin</div>
                     </div>
                     <button
                       type="button"
                       className="btn btn-sm"
+                      style={{ flexShrink: 0 }}
                       onClick={() => {
                         navigator.clipboard?.writeText(jsonlPreviewText).catch(() => {});
                         toast(`${jsonlTab}.jsonl örneği panoya kopyalandı.`, "success");
@@ -2919,7 +3118,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="code-tabs">
+                  <div className="code-tabs" style={{ overflowX: "auto", maxWidth: "100%" }}>
                     {(["posts", "comments", "users", "followers"] as JsonlTab[]).map((tab) => (
                       <button
                         key={tab}
@@ -2932,7 +3131,20 @@ export default function App() {
                     ))}
                   </div>
 
-                  <pre className="terminal" style={{ height: "288px", margin: 0, whiteSpace: "pre" }}>
+                  <pre
+                    className="terminal"
+                    style={{
+                      flex: 1,
+                      minHeight: "420px",
+                      width: "100%",
+                      maxWidth: "100%",
+                      margin: 0,
+                      whiteSpace: "pre",
+                      overflowX: "auto",
+                      overflowY: "auto",
+                      boxSizing: "border-box",
+                    }}
+                  >
                     {jsonlPreviewText}
                   </pre>
                 </div>
@@ -2945,14 +3157,14 @@ export default function App() {
       {/* BACKDROP */}
       <div className={`backdrop ${anyOverlayOpen ? "open" : ""}`} onClick={closeOverlays} />
 
-      {/* USER PROFILE DOSSIER DRAWER */}
+      {/* USER PROFILE Detayları DRAWER */}
       <aside className={`drawer ${selectedUser ? "open" : ""}`}>
         {selectedUser && (
           <>
             <div className="inspector-head">
               <div>
                 <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", color: "var(--text-3)" }}>
-                  Kişi Dossier • owner_id {selectedUser.vk_owner_id}
+                  Kişi Detayları • owner_id {selectedUser.vk_owner_id}
                 </div>
                 <h3 style={{ fontSize: "15.5px", fontWeight: 700 }}>{selectedUser.title}</h3>
               </div>
@@ -3002,18 +3214,18 @@ export default function App() {
               </div>
 
               <div className="tabs">
-                <button type="button" className={`tab ${dossierTab === "overview" ? "active" : ""}`} onClick={() => setDossierTab("overview")}>
+                <button type="button" className={`tab ${DetaylarıTab === "overview" ? "active" : ""}`} onClick={() => setDetaylarıTab("overview")}>
                   Profil Bilgileri
                 </button>
-                <button type="button" className={`tab ${dossierTab === "followers" ? "active" : ""}`} onClick={() => setDossierTab("followers")}>
+                <button type="button" className={`tab ${DetaylarıTab === "followers" ? "active" : ""}`} onClick={() => setDetaylarıTab("followers")}>
                   Takipçiler & Çıkanlar
                 </button>
-                <button type="button" className={`tab ${dossierTab === "matrix" ? "active" : ""}`} onClick={() => setDossierTab("matrix")}>
+                <button type="button" className={`tab ${DetaylarıTab === "matrix" ? "active" : ""}`} onClick={() => setDetaylarıTab("matrix")}>
                   API Erişim Matrisi
                 </button>
               </div>
 
-              {dossierTab === "overview" && (
+              {DetaylarıTab === "overview" && (
                 <>
                   {selectedUser.is_closed && (
                     <div style={{ padding: "12px 14px", borderRadius: "10px", background: "var(--warning-soft)", border: "1px solid var(--warning-border)", fontSize: "12.5px", color: "var(--text-2)" }}>
@@ -3136,12 +3348,16 @@ export default function App() {
                 </>
               )}
 
-              {dossierTab === "followers" && (
+              {DetaylarıTab === "followers" && (
                 <>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-3)" }}>
-                      Veritabanında {fmt(dbFollowersTotal)} takipçi • Değişim izleme aktif
-                    </span>
+  Veritabanında {fmt(dbFollowersTotal)}
+  {userExtras?.followers?.total != null
+    ? ` / ${fmt(userExtras.followers.total)} erişilebilir takipçi`
+    : " takipçi"}{" "}
+  • Değişim izleme aktif
+</span>
                     <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
                       <input
                         type="checkbox"
@@ -3164,38 +3380,109 @@ export default function App() {
                     <>
                       <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                         {dbFollowers.map((f) => {
-                          const fName = f.name || `id${f.id}`;
-                          const isUnfollowed = f.is_following === false;
-                          return (
-                            <div
-                              key={f.id}
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "10px",
-                                padding: "10px 12px",
-                                borderRadius: "10px",
-                                background: "var(--bg-elevated)",
-                                border: "1px solid var(--border)",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <a href={f.url} target="_blank" rel="noreferrer" style={{ fontWeight: 700, fontSize: "12.8px" }}>
-                                  {fName}
-                                </a>
-                                <div style={{ fontSize: "11.5px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
-                                  {f.screen_name ? `@${f.screen_name}` : `id${f.id}`}
-                                </div>
-                              </div>
-                              {isUnfollowed ? (
-                                <span className="chip chip-danger">Takipten Çıktı • {fmtDate(f.unfollowed_at)}</span>
-                              ) : (
-                                <span className="chip chip-success">Takip Ediyor</span>
-                              )}
-                            </div>
-                          );
-                        })}
+  const avatarUrl =
+    f.photo || (f as unknown as { photo_url?: string | null }).photo_url || null;
+  const initials = (f.name || "VK")
+    .split(" ")
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() || "")
+    .join("");
+
+  return (
+    <a
+      key={f.id}
+      href={f.url}
+      target="_blank"
+      rel="noreferrer"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "12px",
+        padding: "10px 12px",
+        borderRadius: "10px",
+        background: "var(--bg-elevated)",
+        border: "1px solid var(--border)",
+        textDecoration: "none",
+        color: "inherit",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+        {avatarUrl ? (
+          <img
+            src={avatarUrl}
+            alt={f.name}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={(e) => {
+              e.currentTarget.style.display = "none";
+              const fallback = e.currentTarget.nextElementSibling as HTMLElement | null;
+              if (fallback) fallback.style.display = "flex";
+            }}
+            style={{
+              width: "36px",
+              height: "36px",
+              borderRadius: "50%",
+              objectFit: "cover",
+              flexShrink: 0,
+              border: "1px solid var(--border)",
+            }}
+          />
+        ) : null}
+
+        <div
+          style={{
+            width: "36px",
+            height: "36px",
+            borderRadius: "50%",
+            background: "rgba(99, 102, 241, 0.16)",
+            color: "#a5b4fc",
+            fontSize: "12px",
+            fontWeight: 700,
+            display: avatarUrl ? "none" : "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
+            border: "1px solid var(--border)",
+          }}
+        >
+          {initials || "VK"}
+        </div>
+
+        <div style={{ minWidth: 0 }}>
+          <div
+            style={{
+              fontWeight: 600,
+              fontSize: "13px",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {f.name}
+          </div>
+          <div
+            style={{
+              fontSize: "11.5px",
+              fontFamily: "var(--font-mono)",
+              color: "var(--text-3)",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            @{f.url?.replace(/^https?:\/\/(www\.)?vk\.(com|ru)\//, "") || `id${f.id}`}
+          </div>
+        </div>
+      </div>
+
+      <span className={`chip ${f.is_following === false ? "chip-danger" : "chip-success"}`}>
+        {f.is_following === false ? "Takipten Çıktı" : "Takip Ediyor"}
+      </span>
+    </a>
+  );
+})}
                       </div>
 
                       {dbFollowersTotalPages > 1 && (
@@ -3232,7 +3519,7 @@ export default function App() {
                 </>
               )}
 
-              {dossierTab === "matrix" && (
+              {DetaylarıTab === "matrix" && (
                 <>
                   <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
                     VK Anonim API uç nokta erişilebilirlik durumu:

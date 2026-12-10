@@ -1,9 +1,14 @@
 # app/scraper/user.py
+from __future__ import annotations
 from datetime import datetime, timezone
 
 from app.core.config import settings
 from app.exceptions.exceptions import VkNotFoundError, VkScraperError
 from app.scraper.parsers import format_relative_label, parse_user_ref
+
+import time
+from typing import Any, Callable
+
 
 USER_FIELDS = (
     "activities,about,books,bdate,"
@@ -308,7 +313,7 @@ def fetch_user_followers_page(
             "user_id": user_id,
             "offset": offset,
             "count": count,
-            "fields": "photo_50,screen_name",
+            "fields": "photo_200,screen_name",
         },
     )
     total = resp.get("count") if isinstance(resp, dict) else None
@@ -328,7 +333,7 @@ def fetch_user_followers_page(
                     "vk_user_id": uid_int,
                     "full_name": full_name or f"id{uid_int}",
                     "screen_name": screen,
-                    "photo_url": item.get("photo_50"),
+                    "photo_url": item.get("photo_200"),
                     "profile_url": f"{site}/{screen or f'id{uid_int}'}",
                 }
             )

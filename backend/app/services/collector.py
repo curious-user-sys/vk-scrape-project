@@ -16,11 +16,109 @@ from app.services.jsonl_exporter import (
 import threading
 from datetime import datetime, time as dt_time, timezone
 from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 _TR_TZ = ZoneInfo("Europe/Istanbul")
 
 _progress_lock = threading.Lock()
 _source_progress: dict[int, dict] = {}
+
+# app/services/collector.py (run_collection içindeki çoklu kaynak paralel yürütme bloğu)
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+def _collect_single_source(
+    source_id: int,
+    run_id: int,
+    post_limit: int | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+    export_dir: str | None,
+    vk_client: VkClient,
+) -> tuple[int, int, str | None, bool]:
+    """Tek bir kaynağı kendi DB oturumuyla tarar -> (added, updated, error_msg, stopped)."""
+    db = SessionLocal()
+    added_sum = 0
+    updated_sum = 0
+    fetched_sum = 0
+    try:
+        src = db.query(Source).filter(Source.id == source_id).first()
+        if not src or not _source_exists(db, source_id):
+            return 0, 0, None, False
+        if src.source_type not in ("user", "community"):
+            return 0, 0, None, False
+        if bool(getattr(src, "is_closed", False)):
+            _set_source_progress(source_id, status="failed", error="Kapalı profil")
+            return 0, 0, None, False
+
+        owner_id = src.vk_owner_id
+        label = f"{src.title} ({owner_id})"
+        _set_source_progress(source_id, status="running", fetched=0, target=post_limit, percent=0)
+        if export_dir:
+            append_source_jsonl(export_dir, src)
+
+        for batch in fetch_post_batches(
+            vk_client,
+            owner_id,
+            limit=post_limit,
+            date_from=date_from,
+            date_to=date_to,
+            should_stop=lambda rid=run_id: _is_run_stop_requested(db, rid),
+        ):
+            if not _source_exists(db, source_id):
+                db.rollback()
+                return added_sum, updated_sum, None, True
+
+            b_added, b_updated = upsert_posts(db, source_id, batch)
+            db.commit()
+
+            if any((item.get("comments_count") or 0) > 0 for item in batch):
+             from app.tasks.manager import enqueue_missing_comments_sync
+             enqueue_missing_comments_sync(
+                 source_type=src.source_type,
+                 export_dir=export_dir,
+                 run_id=run_id,
+             )
+
+            if export_dir and batch:
+                vk_post_ids = [item["vk_post_id"] for item in batch]
+                persisted = (
+                    db.query(Post)
+                    .filter(Post.source_id == source_id, Post.vk_post_id.in_(vk_post_ids))
+                    .all()
+                )
+                append_posts_jsonl(export_dir, persisted, source=src)
+
+            added_sum += b_added
+            updated_sum += b_updated
+            fetched_sum += len(batch)
+            pct = min(100, int((fetched_sum / post_limit) * 100)) if post_limit else 50
+            _set_source_progress(
+                source_id,
+                status="running",
+                fetched=fetched_sum,
+                target=post_limit,
+                added=added_sum,
+                updated=updated_sum,
+                percent=pct,
+            )
+
+            if _is_run_stop_requested(db, run_id):
+                return added_sum, updated_sum, None, True
+
+        _set_source_progress(
+            source_id,
+            status="completed",
+            fetched=fetched_sum,
+            added=added_sum,
+            updated=updated_sum,
+            percent=100,
+        )
+        return added_sum, updated_sum, None, False
+    except Exception as exc:
+        db.rollback()
+        return added_sum, updated_sum, f"{source_id}: {exc}", False
+    finally:
+        db.close()
 
 def _clear_run_progress(run_id: int) -> None:
     with _progress_lock:
@@ -317,101 +415,32 @@ def run_collection(
             error=None,
         )
 
-    for source in sources:
-        if _is_run_stop_requested(db, run.id):
-            was_stopped = True
-            break
-
-        source_id = source.id
-        source_owner_id = source.vk_owner_id
-        source_label = f"{source.title} ({source_owner_id})"
-
-        if not _source_exists(db, source_id):
-            continue
-        if source.source_type not in ("user", "community"):
-            continue
-        if bool(getattr(source, "is_closed", False)):
-            _set_source_progress(source_id, status="failed", error="Kapalı profil")
-            continue
-
-        _set_source_progress(source_id, status="running", fetched=0, target=post_limit, percent=0)
-        if export_dir:
-            append_source_jsonl(export_dir, source)
-
-        source_fetched = 0
-        source_added = 0
-        source_updated = 0
-
-        try:
-            source_stopped = False
-            for batch in fetch_post_batches(
+    workers = max(1, min(8, len(sources))) if sources else 1
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(
+                _collect_single_source,
+                s.id,
+                run.id,
+                post_limit,
+                date_from,
+                date_to,
+                export_dir,
                 vk_client,
-                source_owner_id,
-                limit=post_limit,
-                date_from=date_from,
-                date_to=date_to,
-                should_stop=lambda rid=run.id: _is_run_stop_requested(db, rid),
-            ):  
-                if not _source_exists(db, source_id):
-                    db.rollback()
-                    source_stopped = True
-                    break
-
-                added, updated = upsert_posts(db, source_id, batch)
-                db.commit()
-
-                if export_dir and batch:
-                    vk_post_ids = [item["vk_post_id"] for item in batch]
-                    persisted_posts = (
-                        db.query(Post)
-                        .filter(Post.source_id == source_id, Post.vk_post_id.in_(vk_post_ids))
-                        .all()
-                    )
-                    append_posts_jsonl(export_dir, persisted_posts, source=source)
-
-                total_added += added
-                total_updated += updated
-                source_fetched += len(batch)
-                source_added += added
-                source_updated += updated
-
-                pct = (
-                    min(100, int((source_fetched / post_limit) * 100))
-                    if post_limit
-                    else 50  # tarih modunda toplam sayı baştan bilinmez
-                )
-                _set_source_progress(
-                    source_id,
-                    status="running",
-                    fetched=source_fetched,
-                    target=post_limit,
-                    added=source_added,
-                    updated=source_updated,
-                    percent=pct,
-                )
-
-                if _is_run_stop_requested(db, run.id):
-                    was_stopped = True
-                    source_stopped = True
-                    break
-
-            if source_stopped or was_stopped:
+            ): s
+            for s in sources
+            if not _is_run_stop_requested(db, run.id)
+        }
+        for fut in as_completed(future_map):
+            src_obj = future_map[fut]
+            s_added, s_updated, s_err, s_stopped = fut.result()
+            total_added += s_added
+            total_updated += s_updated
+            if s_err:
+                errors.append(f"{src_obj.title} ({src_obj.vk_owner_id}): {s_err}")
+            if s_stopped:
                 was_stopped = True
-                break
-
-            # Kaynak limit dolmadan bitse bile (ör. toplam 42 postu varsa) %100 tamamlanmış görünür
-            _set_source_progress(
-                source_id,
-                status="completed",
-                fetched=source_fetched,
-                added=source_added,
-                updated=source_updated,
-                percent=100,
-            )           
-        except Exception as exc:
-            db.rollback()
-            errors.append(f"{source_label}: {exc}")
-
+                
     if was_stopped:
         errors.append("Toplama kullanıcı tarafından durduruldu.")
 
@@ -439,6 +468,13 @@ def run_collection(
     if export_dir and run is not None:
         append_scrape_run_jsonl(export_dir, run)
     if run is not None:
+        if not was_stopped:
+            from app.tasks.manager import enqueue_missing_comments_sync
+            enqueue_missing_comments_sync(
+                source_type=source_type,
+                export_dir=export_dir,
+                run_id=None,
+            )
         _clear_run_progress(run.id)
     return run
 

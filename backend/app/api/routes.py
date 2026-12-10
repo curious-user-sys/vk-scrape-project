@@ -1,13 +1,14 @@
 # app/api/routes.py
 from datetime import datetime
+import threading
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from app.models.vk import ScrapeRun
-from app.db.session import SessionLocal, get_db
+from app.db.session import get_db
 from app.exceptions.exceptions import DuplicateSourceError, VkNotFoundError, VkScraperError
+from app.models.vk import ScrapeRun
 from app.schemas.vk import (
     OverviewOut,
     PaginatedCommentsOut,
@@ -19,6 +20,7 @@ from app.schemas.vk import (
     SourceUpdate,
 )
 from app.services import collector as collector_service
+from app.services import jsonl_exporter
 from app.services import overview as overview_service
 from app.services import posts as posts_service
 from app.services import sources as sources_service
@@ -26,6 +28,8 @@ from app.services import translator
 from app.services.collector import request_stop_collection
 from app.services.jsonl_exporter import export_all_db_to_jsonl
 from app.tasks.manager import enqueue_collection, enqueue_user_source_sync
+
+_active_profile_sync_events: dict[int, threading.Event] = {}
 
 router = APIRouter(prefix="/api", tags=["vk-scrape"])
 
@@ -48,6 +52,7 @@ def get_overview(
 def list_sources(db: Session = Depends(get_db)):
     return sources_service.list_sources(db)
 
+
 @router.post("/sources", response_model=SourceOut, status_code=status.HTTP_201_CREATED)
 def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
     try:
@@ -55,8 +60,9 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
             source = sources_service.create_user_source_card(db, input_ref=payload.input_ref)
             enqueue_user_source_sync(source.id)
             return source
-        return sources_service.create_community_source(db, input_ref=payload.input_ref, export_dir=payload.export_dir)
-    
+        return sources_service.create_community_source(
+            db, input_ref=payload.input_ref, export_dir=payload.export_dir
+        )
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -77,7 +83,7 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-#Aktif-Pasif kaynak
+# Aktif-Pasif kaynak
 @router.patch("/sources/{source_id}", response_model=SourceOut)
 def update_source(source_id: int, payload: SourceUpdate, db: Session = Depends(get_db)):
     try:
@@ -114,21 +120,34 @@ def list_users_followers(
 
 
 @router.post("/sources/{source_id}/sync-profile", response_model=SourceOut)
-def sync_source_profile(source_id: int, export_dir: str | None = Query(default=None), db: Session = Depends(get_db)):
+def sync_source_profile(
+    source_id: int,
+    export_dir: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    ev = threading.Event()
+    _active_profile_sync_events[source_id] = ev
     try:
-        return sources_service.sync_user_profile(db, source_id, export_dir=export_dir)
+        return sources_service.sync_user_profile(
+            db, source_id, export_dir=export_dir, stop_event=ev
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except VkScraperError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        _active_profile_sync_events.pop(source_id, None)
+
 
 # ---- Toplama İşlemi ----
+
 
 @router.get("/scrape/progress")
 def get_scrape_progress():
     return {"items": collector_service.get_scrape_progress()}
+
 
 @router.get("/collect/status/{task_id}")
 def get_collection_status(task_id: str, db: Session = Depends(get_db)):
@@ -166,21 +185,15 @@ def get_collection_status(task_id: str, db: Session = Depends(get_db)):
         data["error"] = run.error_summary
     return data
 
+
 @router.post("/scrape/stop")
 def stop_collection(
     source_type: str | None = Query(default=None, pattern="^(community|user)$"),
     run_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    print("DURDURMA İSTEĞİ GELDİ")
-    print("run_id:", run_id)
-    print("source_type:", source_type)
+    return request_stop_collection(db, run_id, source_type)
 
-    result = request_stop_collection(db, run_id, source_type)
-
-    print("SONUÇ:", result)
-
-    return result
 
 @router.post("/scrape/run")
 def trigger_scrape(
@@ -233,9 +246,11 @@ def trigger_scrape(
         "status": run.status,
     }
 
+
 @router.get("/scrape/runs", response_model=list[ScrapeRunOut])
 def list_scrape_runs(limit: int = Query(default=20, ge=1, le=100), db: Session = Depends(get_db)):
     return collector_service.list_scrape_runs(db, limit=limit)
+
 
 # ---- Gönderiler ----
 
@@ -284,7 +299,13 @@ def get_post_comments(
     db: Session = Depends(get_db),
 ):
     try:
-        data = posts_service.sync_comments(db, post_id, page=page, page_size=page_size, export_dir=export_dir,)
+        data = posts_service.sync_comments(
+            db,
+            post_id,
+            page=page,
+            page_size=page_size,
+            export_dir=export_dir,
+        )
     except (LookupError, VkNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except VkScraperError as exc:
@@ -305,18 +326,74 @@ def translate_post(post_id: int, target: str = Query(default="tr"), db: Session 
 
 # ---- Tüm verileri jsonl dosyaya yazma ----
 
+@router.get("/export/stats")
+def get_export_stats(
+    source_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import func
+    from app.models.vk import Comment, Post, Source, UserFollower
+
+    comm_q = db.query(func.count(Source.id)).filter(Source.source_type != "user")
+    user_q = db.query(func.count(Source.id)).filter(Source.source_type == "user")
+    post_q = db.query(func.count(Post.id))
+    comment_q = db.query(func.count(Comment.id))
+    follower_q = db.query(func.count(UserFollower.id))
+
+    if source_id is not None:
+        comm_q = comm_q.filter(Source.id == source_id)
+        user_q = user_q.filter(Source.id == source_id)
+        post_q = post_q.filter(Post.source_id == source_id)
+        comment_q = comment_q.join(Post, Comment.post_id == Post.id).filter(Post.source_id == source_id)
+        follower_q = follower_q.filter(UserFollower.source_id == source_id)
+
+    return {
+        "communities": int(comm_q.scalar() or 0),
+        "users": int(user_q.scalar() or 0),
+        "posts": int(post_q.scalar() or 0),
+        "comments": int(comment_q.scalar() or 0),
+        "followers": int(follower_q.scalar() or 0),
+    }
+
 @router.post("/export/jsonl")
 def export_db_to_jsonl(
     export_dir: str = Query(..., min_length=1, description="Örn: /home/Desktop/vk_exports"),
     source_type: str | None = Query(default=None, pattern="^(community|user)$"),
+    source_ids: list[int] | None = Query(default=None),
+    collections: list[str] | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     try:
-        return export_all_db_to_jsonl(db, export_dir=export_dir, source_type=source_type)
+        return export_all_db_to_jsonl(
+            db,
+            export_dir=export_dir,
+            source_type=source_type,
+            source_ids=source_ids,
+            collections=collections,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=400, detail=f"Dizine yazılamadı: {exc}") from exc
+
+@router.get("/export/progress")
+def get_jsonl_export_progress():
+    return jsonl_exporter.get_export_progress()
+
+@router.post("/export/cancel")
+def cancel_jsonl_export():
+    jsonl_exporter.request_cancel_export()
+    return {"cancelled": True, "message": "Dışa aktarım durdurma sinyali gönderildi."}
+
+
+@router.post("/sources/{source_id}/cancel-sync")
+def cancel_source_profile_sync(source_id: int):
+    ev = _active_profile_sync_events.get(source_id)
+    if ev:
+        ev.set()
+        return {"cancelled": True, "source_id": source_id}
+    return {"cancelled": False, "message": "Aktif profil senkronizasyonu bulunamadı."}
+
 
 # ---- Canlı Topluluk Arama ----
 

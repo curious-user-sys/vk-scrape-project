@@ -2,15 +2,15 @@ import type {
   CommunitySearchItem,
   FollowerEntry,
   Overview,
+  PaginatedComments,
   PaginatedPosts,
   PostCommentItem,
   PostDetail,
   PostEngagementData,
   PostLiker,
+  ScrapeRun,
   Source,
   SourceType,
-  ScrapeRun,
-  PaginatedComments
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
@@ -75,7 +75,6 @@ async function callVkDirect<T>(
 }
 
 export const api = {
-
   stopScrape: (params?: { runId?: number | null; sourceType?: SourceType }) => {
     const qs = new URLSearchParams();
     if (params?.runId != null) qs.set("run_id", String(params.runId));
@@ -139,9 +138,6 @@ export const api = {
   deleteSource: (id: number) =>
     request<void>(`/api/sources/${id}`, { method: "DELETE" }),
 
-
-
-
   triggerScrape: (
     sourceType?: SourceType,
     options?: {
@@ -167,10 +163,38 @@ export const api = {
     );
   },
 
+  getExportStats: (sourceId?: number) => {
+    const qs = sourceId != null ? `?source_id=${sourceId}` : "";
+    return request<{
+      communities: number;
+      users: number;
+      posts: number;
+      comments: number;
+      followers: number;
+    }>(`/api/export/stats${qs}`);
+  },
 
-  exportJsonl: (export_dir: string, source_type?: SourceType) => {
+  exportJsonl: (
+    export_dir: string,
+    options?: {
+      source_type?: SourceType;
+      source_ids?: number[];
+      collections?: string[];
+      signal?: AbortSignal;
+    }
+  ) => {
     const params = new URLSearchParams({ export_dir: export_dir.trim() });
-    if (source_type) params.set("source_type", source_type);
+    if (options?.source_type) params.set("source_type", options.source_type);
+    if (options?.source_ids) {
+      for (const id of options.source_ids) {
+        params.append("source_ids", String(id));
+      }
+    }
+    if (options?.collections) {
+      for (const col of options.collections) {
+        params.append("collections", col);
+      }
+    }
     return request<{
       export_dir: string;
       communities: number;
@@ -178,9 +202,31 @@ export const api = {
       followers: number;
       posts: number;
       comments: number;
-    }>(`/api/export/jsonl?${params.toString()}`, { method: "POST" });
+      cancelled?: boolean;
+    }>(`/api/export/jsonl?${params.toString()}`, {
+      method: "POST",
+      signal: options?.signal,
+    });
   },
 
+  getExportProgress: () =>
+    request<{
+      active: boolean;
+      metrics: Record<
+        string,
+        {
+          status: "pending" | "running" | "completed" | "cancelled";
+          written: number;
+          total: number;
+          percent: number;
+        }
+      >;
+    }>("/api/export/progress"),
+
+  cancelExportJsonl: () =>
+    request<{ cancelled: boolean; message: string }>("/api/export/cancel", {
+      method: "POST",
+    }),
 
   getPosts: (params: {
     source_type?: SourceType;
@@ -192,7 +238,7 @@ export const api = {
     page?: number;
     page_size?: number;
   }) => {
-  const qs = new URLSearchParams();
+    const qs = new URLSearchParams();
     if (params.source_type) qs.set("source_type", params.source_type);
     if (params.q?.trim()) qs.set("q", params.q.trim());
     if (params.source_id) qs.set("source_id", params.source_id);
@@ -373,7 +419,7 @@ export const api = {
       comments,
     };
   },
-getSourceFollowers: (
+  getSourceFollowers: (
     sourceId: number,
     params: { q?: string; only_unfollowed?: boolean; page?: number; page_size?: number }
   ) => {
@@ -407,4 +453,3 @@ getSourceFollowers: (
     );
   },
 };
-
