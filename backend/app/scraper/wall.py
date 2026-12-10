@@ -1,16 +1,13 @@
 # app/scraper/wall.py
-from app.core.config import settings
-from app.scraper.parsers import parse_comment, parse_post
-from typing import Callable, Iterator
-from datetime import datetime
-
-from datetime import datetime
-from typing import Callable, Iterator
-
-from app.core.config import settings
-from app.scraper.parsers import parse_comment, parse_post
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Duvar gönderileri ve yorumların sayfalı/paralel çekilmesi."""
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from typing import Callable, Iterator
+
+from app.core.config import settings
+from app.scraper.parsers import parse_comment, parse_post
+
 
 def fetch_post_batches(
     client,
@@ -30,7 +27,7 @@ def fetch_post_batches(
     seen_ids: set[int] = set()
     offset = 0
     # Tarih modunda sonsuz taramayı önlemek için güvenli üst tavan (taranan sayfa limiti)
-    max_scan_items = 5000
+    max_scan_items = settings.max_scan_items
 
     while True:
         if should_stop is not None and should_stop():
@@ -126,7 +123,7 @@ def _fetch_remaining_thread_items(
     reported_thread_count: int,
     profiles_map: dict[int, str],
     groups_map: dict[int, str],
-    max_thread_workers: int = 6,
+    max_thread_workers: int | None = None,
 ) -> list[dict]:
     """Satır içi gelen alt yorumlardan fazlasını paralel worker'larla sayfalı çeker."""
     thread_items = list(initial_items)
@@ -155,7 +152,7 @@ def _fetch_remaining_thread_items(
         )
         return off, thread_resp if isinstance(thread_resp, dict) else None
 
-    workers = max(1, min(max_thread_workers, len(offsets)))
+    workers = max(1, min(max_thread_workers or settings.comment_thread_workers, len(offsets)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(_pull_offset, off) for off in offsets]
         for fut in as_completed(futures):
@@ -332,3 +329,4 @@ def fetch_all_comments(
         "comments": all_comments,
         "flat_comments": all_flat,
     }
+

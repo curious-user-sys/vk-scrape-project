@@ -5,8 +5,6 @@ import re
 from urllib.parse import urlparse
 
 from app.core.config import settings
-from pathlib import Path
-import json
 
 _VK_HOSTS = ("vk.com", "vk.ru", "vkontakte.ru")
 _SCREEN_NAME_RE = re.compile(r"^[A-Za-z0-9_.]{2,32}$")
@@ -150,28 +148,6 @@ def parse_post(raw: dict, owner_id: int) -> dict:
 
         item = {"type": att_type}
         if att_type == "photo":
-            try:
-                import json
-                import traceback
-                from pathlib import Path
-
-                # desktop = Path.home() / "Desktop"
-                # target_dir = desktop if desktop.exists() else Path("/tmp")
-                # debug_path = target_dir / "raw data.txt"
-
-                debug_entry = {
-                    "post_id": post_id,
-                    "owner_id": owner_id,
-                    "photo_body": body,
-                    "raw_photo_att": att,
-                }
-                # with debug_path.open("a", encoding="utf-8") as f:
-                #     f.write(f"=== POST {owner_id}_{post_id} ===\n")
-                #     f.write(json.dumps(debug_entry, ensure_ascii=False, indent=2, default=str))
-                #     f.write("\n\n")
-            except Exception:
-                print("Debug txt yazma hatası:\n", traceback.format_exc())
-
             sizes = body.get("sizes") or []
             orig = body.get("orig_photo") or {}
 
@@ -202,26 +178,6 @@ def parse_post(raw: dict, owner_id: int) -> dict:
 
             if photo_url:
                 item["url"] = photo_url
-
-
-            # photo_url = orig.get("url") if isinstance(orig, dict) else None
-            # if not photo_url and sizes:
-            #     base_item = next(
-            #         (s for s in sizes if isinstance(s, dict) and s.get("type") == "base" and s.get("url")),
-            #         None,
-            #     )
-            #     if base_item:
-            #         photo_url = base_item.get("url")
-            #     else:
-            #         best = max(
-            #             (s for s in sizes if isinstance(s, dict) and s.get("url")),
-            #             key=lambda s: (s.get("width", 0) or 0) * (s.get("height", 0) or 0),
-            #             default={},
-            #         )
-            #         photo_url = best.get("url")
-
-            # if photo_url:
-            #     item["url"] = photo_url
         elif att_type == "link":
             item["url"] = body.get("url")
             item["title"] = body.get("title")
@@ -322,3 +278,4 @@ def parse_comment(
         "attachments": attachments,
         "thread_count": int(thread_count),
     }
+

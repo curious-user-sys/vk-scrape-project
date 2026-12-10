@@ -116,3 +116,4 @@ def translate_post(db: Session, post_id: int, target: str = "tr") -> str:
     _TRANSLATION_CACHE[cache_key] = translated
     _save_cache()
     return translated
+

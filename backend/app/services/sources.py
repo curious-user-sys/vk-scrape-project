@@ -6,9 +6,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.config import settings
+from app.db.bulk import bulk_upsert
 from app.exceptions.exceptions import DuplicateSourceError, VkScraperError
 from app.models.vk import Source, UserFollower, utcnow
 from app.scraper.community import resolve_community, search_communities
@@ -114,22 +114,17 @@ def _upsert_follower_chunk(
     if not fetched_map:
         return 0
 
-    stmt = pg_insert(UserFollower).values(list(fetched_map.values()))
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["source_id", "vk_user_id"],
-        set_={
-            "full_name": stmt.excluded.full_name,
-            "screen_name": stmt.excluded.screen_name,
-            "photo_url": stmt.excluded.photo_url,
-            "profile_url": stmt.excluded.profile_url,
-            "last_seen_at": stmt.excluded.last_seen_at,
-            "is_following": True,
-            "unfollowed_at": None,
-        },
+    bulk_upsert(
+        db,
+        UserFollower,
+        list(fetched_map.values()),
+        conflict_cols=["source_id", "vk_user_id"],
+        update_cols=["full_name", "screen_name", "photo_url", "profile_url",
+                     "last_seen_at", "is_following", "unfollowed_at"],
     )
-    db.execute(stmt)
     db.commit()
-    db.expunge_all()
+    # Core INSERT nesne yüklemez; eskiden burada çağrılan expunge_all() çağıranın
+    # nesnelerini de session'dan koparıyordu (DetachedInstanceError).
 
     if export_dir:
         src_obj = db.query(Source).filter(Source.id == source_id).first()
@@ -143,9 +138,31 @@ def _upsert_follower_chunk(
                 .all()
             )
             append_followers_jsonl(export_dir, src_obj, saved_rows)
-            db.expunge_all()
+            for row in saved_rows:  # yalnızca bu blokta yüklenen satırları bellekten bırak
+                db.expunge(row)
 
     return len(fetched_map)
+
+
+def _mark_unfollowed(db: Session, source_id: int, seen_ids: set[int]) -> int:
+    """Bu turda görülmeyen aktif takipçileri silmeden 'takipten çıktı' olarak işaretler."""
+    now = utcnow()
+    to_unfollow = [
+        row_id
+        for row_id, vk_uid in (
+            db.query(UserFollower.id, UserFollower.vk_user_id)
+            .filter(UserFollower.source_id == source_id, UserFollower.is_following.is_(True))
+            .yield_per(5000)
+        )
+        if vk_uid not in seen_ids
+    ]
+    for i in range(0, len(to_unfollow), 2000):
+        db.query(UserFollower).filter(UserFollower.id.in_(to_unfollow[i : i + 2000])).update(
+            {"is_following": False, "unfollowed_at": now}, synchronize_session=False
+        )
+    if to_unfollow:
+        db.commit()
+    return len(to_unfollow)
 
 
 def _build_followers_summary(
@@ -290,25 +307,10 @@ def _sync_all_followers_unbounded(
             break
 
     # Yalnızca tarama hatasız ve kesintisiz tamamlandıysa takibi bırakanları işaretle
+    # Yalnızca tarama hatasız ve eksiksiz bittiyse işaretle; yarım taramada
+    # çekilemeyen takipçiler yanlışlıkla "takipten çıktı" sayılmasın.
     if completed_cleanly and not last_error and seen_ids and _source_exists(db, source_id):
-        now = utcnow()
-        to_unfollow_ids: list[int] = []
-        for row_id, vk_uid in (
-            db.query(UserFollower.id, UserFollower.vk_user_id)
-            .filter(UserFollower.source_id == source_id, UserFollower.is_following.is_(True))
-            .yield_per(5000)
-        ):
-            if vk_uid not in seen_ids:
-                to_unfollow_ids.append(row_id)
-
-        for i in range(0, len(to_unfollow_ids), 2000):
-            batch_ids = to_unfollow_ids[i : i + 2000]
-            db.query(UserFollower).filter(UserFollower.id.in_(batch_ids)).update(
-                {"is_following": False, "unfollowed_at": now},
-                synchronize_session=False,
-            )
-        if to_unfollow_ids:
-            db.commit()
+        _mark_unfollowed(db, source_id, seen_ids)
 
     return _build_followers_summary(
         db,
@@ -364,7 +366,7 @@ def run_user_source_sync(
             current.vk_owner_id,
             vk_client,
             page_size=follower_page_size,
-            parallel_pages=10,
+            parallel_pages=settings.follower_parallel_pages,
             export_dir=export_dir,
         )
         _update_source_profile_data(db, source_id, followers_summary=followers_summary)
@@ -520,6 +522,9 @@ def upsert_user_followers(
             "error": "Kaynak bulunamadı.",
         }
     saved_cnt = _upsert_follower_chunk(db, source_id, followers_data or [], export_dir=export_dir)
+    if mark_missing_as_unfollowed:  # parametre eskiden hiç kullanılmıyordu
+        seen = {int(f.get("vk_user_id") or f.get("id")) for f in followers_data or []}
+        _mark_unfollowed(db, source_id, seen)
     return _build_followers_summary(
         db,
         source_id,
@@ -634,10 +639,8 @@ def sync_user_profile(
             source_id,
             followers_summary=followers_summary,
         )
-        source = db.query(Source).filter(Source.id == source_id).first()
-        if not source:
-            raise LookupError("Kaynak bulunamadı.")
-        if not updated:
+        updated = db.get(Source, source_id)
+        if updated is None:
             raise LookupError("Kaynak işlem sırasında silindi.")
 
     if export_dir:
@@ -649,3 +652,4 @@ def search_vk_communities(query: str, limit: int = 8) -> list[dict]:
     """VK üzerinden canlı topluluk araması yapar."""
     client = VkClient(request_delay=0.0, max_retries=1)
     return search_communities(client, query.strip(), count=limit)
+

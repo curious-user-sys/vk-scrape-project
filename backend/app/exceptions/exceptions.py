@@ -13,3 +13,5 @@ class VkTransientError(VkScraperError):
 
 class DuplicateSourceError(Exception):
     """Aynı VK kaynağı veritabanında zaten kayıtlı olduğunda fırlatılır."""
+
+

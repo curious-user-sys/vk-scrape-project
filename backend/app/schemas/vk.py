@@ -143,3 +143,4 @@ class PaginatedCommentsOut(BaseModel):
     added_count: int
     updated_count: int
     items: list[CommentItemOut]
+

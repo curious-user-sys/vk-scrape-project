@@ -1,3 +1,4 @@
+# app/services/json_exporter.py
 from __future__ import annotations
 
 import json
@@ -110,7 +111,14 @@ def resolve_export_dir(export_dir: str | os.PathLike[str] | None) -> Path | None
     if not raw:
         return None
 
-    target = Path(raw).expanduser().resolve()
+    from app.core.config import settings
+
+    base = Path(settings.export_base_dir).expanduser().resolve()
+    candidate = Path(raw).expanduser()
+    target = (candidate if candidate.is_absolute() else base / candidate).resolve()
+    # Path traversal koruması: hedef, izin verilen ana klasörün içinde olmalı
+    if target != base and base not in target.parents:
+        raise ValueError(f"Dışa aktarım klasörü {base} altında olmalıdır.")
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -516,3 +524,4 @@ def export_all_db_to_jsonl(
         "cancelled": cancelled or is_export_cancelled(),
         **counts,
     }
+

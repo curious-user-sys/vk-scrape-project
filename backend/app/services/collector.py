@@ -1,9 +1,19 @@
 # app/services/collector.py
-from sqlalchemy import desc
-from sqlalchemy.orm import Session
+"""Gönderi toplama motoru: aktif kaynakları paralel tarar, DB'ye ve (isteğe bağlı) JSONL'e yazar."""
+from __future__ import annotations
+
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, time as dt_time, timezone
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
-from app.db.session import SessionLocal
+from app.db.session import session_scope
 from app.models.vk import Post, ScrapeRun, Source, utcnow
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_post_batches
@@ -12,304 +22,35 @@ from app.services.jsonl_exporter import (
     append_scrape_run_jsonl,
     append_source_jsonl,
 )
+from app.services.progress import ProgressTracker
+from app.services.upserts import upsert_posts
 
-import threading
-from datetime import datetime, time as dt_time, timezone
-from zoneinfo import ZoneInfo
-from concurrent.futures import ThreadPoolExecutor, as_completed
+logger = logging.getLogger(__name__)
 
 _TR_TZ = ZoneInfo("Europe/Istanbul")
+ACTIVE_STATUSES = ("queued", "running")
+STOP_NOTE = "Kullanıcı tarafından durdurma isteği gönderildi."
 
-_progress_lock = threading.Lock()
-_source_progress: dict[int, dict] = {}
+progress = ProgressTracker()
 
-# app/services/collector.py (run_collection içindeki çoklu kaynak paralel yürütme bloğu)
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-def _collect_single_source(
-    source_id: int,
-    run_id: int,
-    post_limit: int | None,
-    date_from: datetime | None,
-    date_to: datetime | None,
-    export_dir: str | None,
-    vk_client: VkClient,
-) -> tuple[int, int, str | None, bool]:
-    """Tek bir kaynağı kendi DB oturumuyla tarar -> (added, updated, error_msg, stopped)."""
-    db = SessionLocal()
-    added_sum = 0
-    updated_sum = 0
-    fetched_sum = 0
-    try:
-        src = db.query(Source).filter(Source.id == source_id).first()
-        if not src or not _source_exists(db, source_id):
-            return 0, 0, None, False
-        if src.source_type not in ("user", "community"):
-            return 0, 0, None, False
-        if bool(getattr(src, "is_closed", False)):
-            _set_source_progress(source_id, status="failed", error="Kapalı profil")
-            return 0, 0, None, False
-
-        owner_id = src.vk_owner_id
-        label = f"{src.title} ({owner_id})"
-        _set_source_progress(source_id, status="running", fetched=0, target=post_limit, percent=0)
-        if export_dir:
-            append_source_jsonl(export_dir, src)
-
-        for batch in fetch_post_batches(
-            vk_client,
-            owner_id,
-            limit=post_limit,
-            date_from=date_from,
-            date_to=date_to,
-            should_stop=lambda rid=run_id: _is_run_stop_requested(db, rid),
-        ):
-            if not _source_exists(db, source_id):
-                db.rollback()
-                return added_sum, updated_sum, None, True
-
-            b_added, b_updated = upsert_posts(db, source_id, batch)
-            db.commit()
-
-            if any((item.get("comments_count") or 0) > 0 for item in batch):
-             from app.tasks.manager import enqueue_missing_comments_sync
-             enqueue_missing_comments_sync(
-                 source_type=src.source_type,
-                 export_dir=export_dir,
-                 run_id=run_id,
-             )
-
-            if export_dir and batch:
-                vk_post_ids = [item["vk_post_id"] for item in batch]
-                persisted = (
-                    db.query(Post)
-                    .filter(Post.source_id == source_id, Post.vk_post_id.in_(vk_post_ids))
-                    .all()
-                )
-                append_posts_jsonl(export_dir, persisted, source=src)
-
-            added_sum += b_added
-            updated_sum += b_updated
-            fetched_sum += len(batch)
-            pct = min(100, int((fetched_sum / post_limit) * 100)) if post_limit else 50
-            _set_source_progress(
-                source_id,
-                status="running",
-                fetched=fetched_sum,
-                target=post_limit,
-                added=added_sum,
-                updated=updated_sum,
-                percent=pct,
-            )
-
-            if _is_run_stop_requested(db, run_id):
-                return added_sum, updated_sum, None, True
-
-        _set_source_progress(
-            source_id,
-            status="completed",
-            fetched=fetched_sum,
-            added=added_sum,
-            updated=updated_sum,
-            percent=100,
-        )
-        return added_sum, updated_sum, None, False
-    except Exception as exc:
-        db.rollback()
-        return added_sum, updated_sum, f"{source_id}: {exc}", False
-    finally:
-        db.close()
-
-def _clear_run_progress(run_id: int) -> None:
-    with _progress_lock:
-        to_delete = [
-            sid for sid, info in _source_progress.items()
-            if info.get("run_id") == run_id
-        ]
-        for sid in to_delete:
-            _source_progress.pop(sid, None)
-
-def _set_source_progress(source_id: int, **fields) -> None:
-    with _progress_lock:
-        current = _source_progress.get(source_id, {"source_id": source_id})
-        current.update(fields)
-        _source_progress[source_id] = current
+# Yorum işçisini tetiklemek için dışarıdan verilen geri çağırım.
+CommentsHook = Callable[[str | None, str | None, int | None], None]
 
 
-def get_scrape_progress() -> dict[int, dict]:
-    with _progress_lock:
-        return {sid: dict(info) for sid, info in _source_progress.items()}
+class CollectionAlreadyRunning(Exception):
+    """Aynı tipte zaten çalışan/kuyruktaki bir tarama varken yenisi istenirse."""
 
-def cleanup_stale_runs(
-    reason: str = "Uygulama kapatıldığı için yarım kalan çalışma sonlandırıldı.",
-    task_id: str | None = None,
-) -> int:
-    """Açık kalmış running/queued ScrapeRun kayıtlarını partial veya failed yapar."""
-    db = SessionLocal()
-    try:
-        now = utcnow()
-        query = db.query(ScrapeRun).filter(ScrapeRun.status.in_(["running", "queued"]))
-        if task_id:
-            query = query.filter(ScrapeRun.task_id == task_id)
-        stale_runs = query.all()
 
-        for run in stale_runs:
-            has_progress = (run.added_count or 0) > 0 or (run.updated_count or 0) > 0
-            run.status = "partial" if has_progress else "failed"
-            if hasattr(run, "stop_requested"):
-                run.stop_requested = False
-            if run.finished_at is None:
-                run.finished_at = now
-            run.error_summary = (
-                f"{run.error_summary}\n{reason}".strip() if run.error_summary else reason
-            )
+@dataclass
+class SourceResult:
+    added: int = 0
+    updated: int = 0
+    error: str | None = None
+    stopped: bool = False
+    had_comments: bool = False
 
-        # Yarım kalmış kullanıcı profili senkronizasyonlarını da kapat
-        stale_sources = (
-            db.query(Source)
-            .filter(Source.sync_status.in_(["pending", "processing"]))
-            .all()
-        )
-        for src in stale_sources:
-            src.sync_status = "failed"
-            src.sync_error = reason
 
-        db.commit()
-
-        # Bellek içi progress bar durumlarında açık kalanları stopped yap
-        with _progress_lock:
-            for info in _source_progress.values():
-                if info.get("status") in ("running", "queued"):
-                    info["status"] = "stopped"
-                    info["error"] = reason
-
-        return len(stale_runs)
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
-
-def _source_exists(db: Session, source_id: int) -> bool:
-    """Kaynağın veritabanında hâlâ mevcut olup olmadığını kontrol eder."""
-    return db.query(Source.id).filter(Source.id == source_id).first() is not None
-
-def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
-    """Son tarama geçmişini en yeniden eskiye doğru döner."""
-    return (
-        db.query(ScrapeRun)
-        .order_by(desc(ScrapeRun.started_at))
-        .limit(limit)
-        .all()
-    )
-
-def _is_run_stop_requested(db: Session, run_id: int) -> bool:
-    db.expire_all()
-    flag = (
-        db.query(ScrapeRun.stop_requested)
-        .filter(ScrapeRun.id == run_id)
-        .scalar()
-    )
-    return bool(flag)
-def is_collection_running(db: Session, source_type: str | None = None) -> bool:
-    """Belirtilen kaynak tipinde (veya genel olarak) aktif tarama olup olmadığını döner."""
-    q = db.query(ScrapeRun.id).filter(ScrapeRun.status.in_(["running", "queued"]))
-    if source_type in ("community", "user"):
-        q = q.filter(ScrapeRun.source_type == source_type)
-    return q.first() is not None
-
-def request_stop_collection(
-    db: Session,
-    run_id: int | None = None,
-    source_type: str | None = None,
-) -> dict:
-    """Çalışan veya kuyruktaki taramaya DB üzerinden durdurma sinyali gönderir."""
-    q = db.query(ScrapeRun).filter(ScrapeRun.status.in_(["running", "queued"]))
-    if run_id is not None:
-        q = q.filter(ScrapeRun.id == run_id)
-    elif source_type in ("community", "user"):
-        q = q.filter(ScrapeRun.source_type == source_type)
-
-    active_run = q.order_by(ScrapeRun.id.desc()).first()
-    if not active_run:
-        return {
-            "stopped": False,
-            "run_id": None,
-            "message": "Durdurulacak aktif toplama işlemi bulunamadı.",
-        }
-
-    active_run.stop_requested = True
-    note = "Kullanıcı tarafından durdurma isteği gönderildi."
-
-    if active_run.status == "queued":
-        active_run.status = "partial"
-        active_run.finished_at = utcnow()
-        active_run.error_summary = (
-            f"{active_run.error_summary}\n{note}".strip()
-            if active_run.error_summary
-            else note
-        )
-
-    db.commit()
-    db.refresh(active_run)
-    _clear_run_progress(active_run.id)
-    return {
-        "stopped": True,
-        "run_id": active_run.id,
-        "task_id": active_run.task_id,
-        "status": active_run.status,
-        "stop_requested": active_run.stop_requested,
-        "message": "Durdurma sinyali veritabanına işlendi.",
-    }
-
-def upsert_posts(db: Session, source_id: int, posts_data: list[dict]) -> tuple[int, int]:
-    """Gönderileri (source_id, vk_post_id) üzerinden ekler veya günceller."""
-    now = utcnow()
-    added = 0
-    updated = 0
-
-    # Aynı batch içinde mükerrer vk_post_id varsa tekilleştir
-    unique_posts: dict[int, dict] = {}
-    for item in posts_data:
-        unique_posts[item["vk_post_id"]] = item
-
-    for vk_post_id, item in unique_posts.items():
-        existing = (
-            db.query(Post)
-            .filter(Post.source_id == source_id, Post.vk_post_id == vk_post_id)
-            .first()
-        )
-        if existing:
-            existing.url = item["url"]
-            existing.text = item.get("text")
-            existing.published_at = item["published_at"]
-            existing.likes_count = item.get("likes_count", 0)
-            existing.comments_count = item.get("comments_count", 0)
-            existing.reposts_count = item.get("reposts_count", 0)
-            existing.views_count = item.get("views_count")
-            existing.attachments = item.get("attachments")
-            existing.last_seen_at = now
-            updated += 1
-        else:
-            db.add(
-                Post(
-                    source_id=source_id,
-                    vk_post_id=vk_post_id,
-                    url=item["url"],
-                    text=item.get("text"),
-                    published_at=item["published_at"],
-                    likes_count=item.get("likes_count", 0),
-                    comments_count=item.get("comments_count", 0),
-                    reposts_count=item.get("reposts_count", 0),
-                    views_count=item.get("views_count"),
-                    attachments=item.get("attachments"),
-                    first_seen_at=now,
-                    last_seen_at=now,
-                )
-            )
-            added += 1
-
-    return added, updated
+# ---------------------------------------------------------------- yardımcılar
 
 def resolve_date_range(
     start_date: str | None = None,
@@ -317,43 +58,197 @@ def resolve_date_range(
     end_date: str | None = None,
     end_time: str | None = None,
 ) -> tuple[datetime | None, datetime | None]:
-    """
-    YYYY-MM-DD ve opsiyonel HH:MM girdilerini UTC (date_from, date_to) aralığına çevirir.
-    - Sadece start_date verilirse o günün tamamını (veya start_time..23:59:59) kapsar.
-    - start_date + end_date verilirse saat girilmezse 00:00:00..23:59:59 alır.
-    """
+    """'YYYY-MM-DD' + 'HH:MM' girdilerini İstanbul saatine göre yorumlayıp UTC aralığına çevirir."""
     if not start_date and not end_date:
         return None, None
-
-    if not start_date and end_date:
-        start_date = end_date
+    start_date = start_date or end_date
 
     s_date = datetime.strptime(start_date.strip(), "%Y-%m-%d").date()
-    e_date = (
-        datetime.strptime(end_date.strip(), "%Y-%m-%d").date()
-        if end_date and end_date.strip()
-        else s_date
-    )
+    e_date = datetime.strptime(end_date.strip(), "%Y-%m-%d").date() if end_date and end_date.strip() else s_date
 
-    if start_time and start_time.strip():
-        parts = [int(p) for p in start_time.strip().split(":")]
-        s_t = dt_time(parts[0], parts[1], parts[2] if len(parts) > 2 else 0)
-    else:
-        s_t = dt_time(0, 0, 0)
+    def _parse(t: str | None, default: dt_time, default_sec: int) -> dt_time:
+        if not t or not t.strip():
+            return default
+        parts = [int(p) for p in t.strip().split(":")]
+        return dt_time(parts[0], parts[1], parts[2] if len(parts) > 2 else default_sec)
 
-    if end_time and end_time.strip():
-        parts = [int(p) for p in end_time.strip().split(":")]
-        e_t = dt_time(parts[0], parts[1], parts[2] if len(parts) > 2 else 59)
-    else:
-        e_t = dt_time(23, 59, 59)
-
-    date_from = datetime.combine(s_date, s_t, tzinfo=_TR_TZ).astimezone(timezone.utc)
-    date_to = datetime.combine(e_date, e_t, tzinfo=_TR_TZ).astimezone(timezone.utc)
-
+    date_from = datetime.combine(s_date, _parse(start_time, dt_time(0, 0, 0), 0), tzinfo=_TR_TZ)
+    date_to = datetime.combine(e_date, _parse(end_time, dt_time(23, 59, 59), 59), tzinfo=_TR_TZ)
     if date_from > date_to:
         raise ValueError("Başlangıç tarihi/saati, bitiş tarihinden büyük olamaz.")
+    return date_from.astimezone(timezone.utc), date_to.astimezone(timezone.utc)
 
-    return date_from, date_to
+
+def effective_post_limit(limit: int | None, date_from, date_to) -> int | None:
+    """Tarih modunda limit verilmediyse sınırsız (None), değilse limit ya da varsayılan."""
+    if date_from is not None or date_to is not None:
+        return limit
+    return limit or settings.default_post_limit
+
+
+def decide_run_status(*, stopped: bool, errors: list[str], had_progress: bool, source_count: int) -> str:
+    """Saf fonksiyon: run'ın son durumunu belirler (kolay test edilir)."""
+    if stopped:
+        return "partial"
+    if not errors:
+        return "completed"
+    if had_progress or len(errors) < source_count:
+        return "partial"
+    return "failed"
+
+
+def is_run_stop_requested(db: Session, run_id: int) -> bool:
+    db.expire_all()  # önbelleği değil DB'deki güncel değeri oku
+    return bool(db.scalar(select(ScrapeRun.stop_requested).where(ScrapeRun.id == run_id)))
+
+
+def is_collection_running(db: Session, source_type: str | None = None) -> bool:
+    q = select(ScrapeRun.id).where(ScrapeRun.status.in_(ACTIVE_STATUSES))
+    if source_type in ("community", "user"):
+        q = q.where(ScrapeRun.source_type.in_([source_type, "all"]))
+    return db.scalar(q.limit(1)) is not None
+
+
+def _source_exists(db: Session, source_id: int) -> bool:
+    return db.scalar(select(Source.id).where(Source.id == source_id)) is not None
+
+
+def _append_note(current: str | None, note: str) -> str:
+    return f"{current}\n{note}".strip() if current else note
+
+
+# ---------------------------------------------------------------- run yönetimi
+
+def create_run(db: Session, source_type: str | None) -> ScrapeRun:
+    """Yeni 'queued' run oluşturur; aynı tipte aktif run varsa hata verir."""
+    if is_collection_running(db, source_type):
+        raise CollectionAlreadyRunning("Zaten devam eden bir toplama işlemi var.")
+    run = ScrapeRun(status="queued", source_type=source_type or "all",
+                    stop_requested=False, added_count=0, updated_count=0)
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def list_scrape_runs(db: Session, limit: int = 20) -> list[ScrapeRun]:
+    return db.query(ScrapeRun).order_by(desc(ScrapeRun.started_at)).limit(limit).all()
+
+
+def get_scrape_progress() -> dict[int, dict]:
+    return progress.snapshot()
+
+
+def request_stop_collection(db: Session, run_id: int | None = None, source_type: str | None = None) -> dict:
+    """Durdurma bayrağını DB'ye yazar; tarama thread'leri bu bayrağı okuyup kendileri çıkar."""
+    q = db.query(ScrapeRun).filter(ScrapeRun.status.in_(ACTIVE_STATUSES))
+    if run_id is not None:
+        q = q.filter(ScrapeRun.id == run_id)
+    elif source_type in ("community", "user"):
+        q = q.filter(ScrapeRun.source_type == source_type)
+
+    run = q.order_by(ScrapeRun.id.desc()).first()
+    if not run:
+        return {"stopped": False, "run_id": None,
+                "message": "Durdurulacak aktif toplama işlemi bulunamadı."}
+
+    run.stop_requested = True
+    if run.status == "queued":  # henüz başlamadı -> hemen kapat
+        run.status = "partial"
+        run.finished_at = utcnow()
+        run.error_summary = _append_note(run.error_summary, STOP_NOTE)
+    db.commit()
+    db.refresh(run)
+    progress.clear_run(run.id)
+    return {"stopped": True, "run_id": run.id, "task_id": run.task_id, "status": run.status,
+            "stop_requested": run.stop_requested, "message": "Durdurma sinyali veritabanına işlendi."}
+
+
+def cleanup_stale_runs(reason: str = "Uygulama kapatıldığı için yarım kalan çalışma sonlandırıldı.") -> int:
+    """Açılış/kapanışta asılı kalmış run ve kullanıcı senkronizasyonlarını kapatır."""
+    with session_scope() as db:
+        now = utcnow()
+        stale = db.query(ScrapeRun).filter(ScrapeRun.status.in_(ACTIVE_STATUSES)).all()
+        for run in stale:
+            had_progress = (run.added_count or 0) > 0 or (run.updated_count or 0) > 0
+            run.status = "partial" if had_progress else "failed"
+            run.stop_requested = False
+            run.finished_at = run.finished_at or now
+            run.error_summary = _append_note(run.error_summary, reason)
+
+        for src in db.query(Source).filter(Source.sync_status.in_(["pending", "processing"])):
+            src.sync_status, src.sync_error = "failed", reason
+        db.commit()
+    progress.stop_open(reason)
+    return len(stale)
+
+
+# ---------------------------------------------------------------- tarama
+
+def _collect_single_source(
+    session_factory: sessionmaker,
+    source_id: int,
+    run_id: int,
+    post_limit: int | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+    export_dir: str | None,
+    client: VkClient,
+) -> SourceResult:
+    """Tek kaynağı tarar. Thread içinde çalışır -> KENDİ session'ını açar."""
+    result = SourceResult()
+    fetched = 0
+    with session_factory() as db:
+        try:
+            src = db.get(Source, source_id)
+            if src is None:
+                return result
+            if src.is_closed:
+                progress.update(source_id, status="failed", error="Kapalı profil")
+                return result
+
+            progress.update(source_id, status="running")
+            if export_dir:
+                append_source_jsonl(export_dir, src)
+
+            for batch in fetch_post_batches(
+                client, src.vk_owner_id, limit=post_limit, date_from=date_from, date_to=date_to,
+                should_stop=lambda: is_run_stop_requested(db, run_id),
+            ):
+                if not _source_exists(db, source_id):  # tarama sırasında silindi
+                    db.rollback()
+                    result.stopped = True
+                    return result
+
+                added, updated = upsert_posts(db, source_id, batch)
+                db.commit()
+                result.added += added
+                result.updated += updated
+                result.had_comments |= any((p.get("comments_count") or 0) > 0 for p in batch)
+
+                if export_dir:
+                    ids = [p["vk_post_id"] for p in batch]
+                    saved = db.query(Post).filter(Post.source_id == source_id, Post.vk_post_id.in_(ids)).all()
+                    append_posts_jsonl(export_dir, saved, source=src)
+
+                fetched += len(batch)
+                progress.update(
+                    source_id, status="running", fetched=fetched, added=result.added, updated=result.updated,
+                    percent=min(100, fetched * 100 // post_limit) if post_limit else 50,
+                )
+
+            if is_run_stop_requested(db, run_id):
+                result.stopped = True
+                progress.update(source_id, status="stopped")
+            else:
+                progress.update(source_id, status="completed", percent=100)
+        except Exception as exc:  # bir kaynağın hatası diğerlerini durdurmaz
+            db.rollback()
+            logger.warning("Kaynak #%s taranamadı: %s", source_id, exc)
+            result.error = str(exc)
+            progress.update(source_id, status="failed", error=str(exc))
+    return result
+
 
 def run_collection(
     db: Session,
@@ -364,139 +259,79 @@ def run_collection(
     date_to: datetime | None = None,
     client: VkClient | None = None,
     export_dir: str | None = None,
+    on_comments_needed: CommentsHook | None = None,
 ) -> ScrapeRun | None:
+    """Aktif kaynakları en fazla `collection_workers` thread ile paralel tarar."""
+    run = db.get(ScrapeRun, run_id) if run_id is not None else create_run(db, source_type)
+    if run is None:
+        return None
 
-    is_date_mode = date_from is not None or date_to is not None
-    # Tarih modunda kullanıcı özellikle limit vermediyse tüm aralığı çek (limit=None)
-    post_limit = limit if is_date_mode else (limit or settings.default_post_limit)
-    vk_client = client or VkClient()
+    # Kuyrukta beklerken durdurulmuş olabilir -> hiç başlama (eski kodda 'completed' oluyordu)
+    if run.stop_requested or run.status not in ACTIVE_STATUSES:
+        if run.status in ACTIVE_STATUSES:
+            run.status, run.finished_at = "partial", utcnow()
+            run.error_summary = _append_note(run.error_summary, STOP_NOTE)
+            db.commit()
+        return run
 
-    if run_id is not None:
-        run = db.query(ScrapeRun).filter(ScrapeRun.id == run_id).first()
-        if run is None:
-            return None
-    else:
-        run = ScrapeRun(
-            started_at=utcnow(),
-            status="running",
-            source_type=source_type or "all",
-            added_count=0,
-            updated_count=0,
-        )
-        db.add(run)
-        db.commit()
-        db.refresh(run)
-
-    run.started_at = run.started_at or utcnow()
     run.status = "running"
+    run.started_at = run.started_at or utcnow()
     db.commit()
-    db.refresh(run)
 
-    errors: list[str] = []
-    total_added = 0
-    total_updated = 0
-    was_stopped = False
+    post_limit = effective_post_limit(limit, date_from, date_to)
+    vk_client = client or VkClient()
+    # Thread'ler, çağıranın session'ıyla AYNI veritabanına bağlanan YENİ session'lar açar
+    session_factory = sessionmaker(bind=db.get_bind(), autoflush=False)
 
     q = db.query(Source).filter(Source.is_active.is_(True))
     if source_type in ("community", "user"):
         q = q.filter(Source.source_type == source_type)
-    sources = q.all()
+    sources = {s.id: s.title for s in q.all()}
 
-    for s in sources:
-        _set_source_progress(
-            s.id,
-            run_id=run.id,
-            status="queued",
-            fetched=0,
-            target=post_limit,
-            added=0,
-            updated=0,
-            percent=0,
-            error=None,
-        )
+    for sid in sources:
+        progress.update(sid, run_id=run.id, status="queued", fetched=0, target=post_limit,
+                        added=0, updated=0, percent=0, error=None)
 
-    workers = max(1, min(8, len(sources))) if sources else 1
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {
-            pool.submit(
-                _collect_single_source,
-                s.id,
-                run.id,
-                post_limit,
-                date_from,
-                date_to,
-                export_dir,
-                vk_client,
-            ): s
-            for s in sources
-            if not _is_run_stop_requested(db, run.id)
-        }
-        for fut in as_completed(future_map):
-            src_obj = future_map[fut]
-            s_added, s_updated, s_err, s_stopped = fut.result()
-            total_added += s_added
-            total_updated += s_updated
-            if s_err:
-                errors.append(f"{src_obj.title} ({src_obj.vk_owner_id}): {s_err}")
-            if s_stopped:
-                was_stopped = True
-                
-    if was_stopped:
+    errors: list[str] = []
+    total_added = total_updated = 0
+    stopped = had_comments = False
+
+    if sources:
+        with ThreadPoolExecutor(max_workers=min(settings.collection_workers, len(sources)),
+                                thread_name_prefix="collect") as pool:
+            futures = {
+                pool.submit(_collect_single_source, session_factory, sid, run.id, post_limit,
+                            date_from, date_to, export_dir, vk_client): sid
+                for sid in sources
+            }
+            for fut in as_completed(futures):
+                res = fut.result()
+                total_added += res.added
+                total_updated += res.updated
+                stopped |= res.stopped
+                had_comments |= res.had_comments
+                if res.error:
+                    errors.append(f"{sources[futures[fut]]}: {res.error}")
+
+    if stopped:
         errors.append("Toplama kullanıcı tarafından durduruldu.")
 
-    run = db.query(ScrapeRun).filter(ScrapeRun.id == run.id).first()
-   
+    db.expire_all()
+    run = db.get(ScrapeRun, run.id)
+    if run is None:
+        return None
+    run.finished_at = utcnow()
+    run.added_count, run.updated_count = total_added, total_updated
+    run.error_summary = "\n".join(errors) or None
+    run.status = decide_run_status(stopped=stopped, errors=errors,
+                                   had_progress=bool(total_added or total_updated),
+                                   source_count=len(sources))
+    db.commit()
+    db.refresh(run)
 
-    if run is not None:
-        run.finished_at = utcnow()
-        run.added_count = total_added
-        run.updated_count = total_updated
-        run.error_summary = "\n".join(errors) if errors else None
-
-        if was_stopped or (
-            errors and (total_added > 0 or total_updated > 0 or len(errors) < len(sources))
-        ):
-            run.status = "partial"
-        elif not errors:
-            run.status = "completed"
-        else:
-            run.status = "failed"
-
-        db.commit()
-        db.refresh(run)
-
-    if export_dir and run is not None:
+    if export_dir:
         append_scrape_run_jsonl(export_dir, run)
-    if run is not None:
-        if not was_stopped:
-            from app.tasks.manager import enqueue_missing_comments_sync
-            enqueue_missing_comments_sync(
-                source_type=source_type,
-                export_dir=export_dir,
-                run_id=None,
-            )
-        _clear_run_progress(run.id)
+    if on_comments_needed and had_comments and not stopped:
+        on_comments_needed(source_type, export_dir, None)
+    progress.clear_run(run.id)
     return run
-
-def run_collection_bg(
-    run_id: int | None = None,
-    limit: int | None = None,
-    source_type: str | None = None,
-    date_from: datetime | None = None,
-    date_to: datetime | None = None,
-    export_dir: str | None = None,
-) -> None:
-    db = SessionLocal()
-    try:
-        run_collection(
-            db,
-            run_id=run_id,
-            limit=limit,
-            source_type=source_type,
-            date_from=date_from,
-            date_to=date_to,
-            export_dir=export_dir,
-        )
-    finally:
-        db.close()
-        

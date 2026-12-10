@@ -6,8 +6,6 @@ from app.core.config import settings
 from app.exceptions.exceptions import VkNotFoundError, VkScraperError
 from app.scraper.parsers import format_relative_label, parse_user_ref
 
-import time
-from typing import Any, Callable
 
 
 USER_FIELDS = (
@@ -23,52 +21,6 @@ USER_FIELDS = (
     "quotes,relation,relatives,timezone,tv,universities,is_verified,"
     "can_access_closed,country,deactivated"
 )
-
-
-def _fetch_user_media_and_subscriptions(client, user_id: int) -> dict:
-    """Takipçiler HARİÇ fotoğraf, video ve topluluk aboneliklerini çeker."""
-    site = settings.vk_api_origin
-    extras: dict = {}
-
-    try:
-        p_resp = client.call(
-            "photos.getAll",
-            {"owner_id": user_id, "offset": 0, "count": 10, "photo_sizes": 1},
-        )
-        photos = []
-        for item in (p_resp.get("items") or []):
-            sizes = item.get("sizes") or []
-            best = max(sizes, key=lambda s: (s.get("width", 0), s.get("height", 0))) if sizes else {}
-            if best.get("url"):
-                photos.append(
-                    {
-                        "id": item.get("id"),
-                        "url": best["url"],
-                        "link": f"{site}/photo{user_id}_{item.get('id')}",
-                    }
-                )
-        extras["photos"] = {"accessible": True, "total": p_resp.get("count", 0), "sample": photos}
-    except VkScraperError as exc:
-        extras["photos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
-
-    try:
-        v_resp = client.call("video.get", {"owner_id": user_id, "offset": 0, "count": 10})
-        videos = [
-            {
-                "id": item.get("id"),
-                "title": item.get("title") or "Video",
-                "views": item.get("views"),
-                "link": f"{site}/video{item.get('owner_id')}_{item.get('id')}",
-            }
-            for item in (v_resp.get("items") or [])
-        ]
-        extras["videos"] = {"accessible": True, "total": v_resp.get("count", 0), "sample": videos}
-    except VkScraperError as exc:
-        extras["videos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
-
-    extras["subscriptions"] = fetch_user_subscriptions(client, user_id)
-    return extras
-
 
 def resolve_user(client, raw_input: str):
     """
@@ -225,6 +177,51 @@ def resolve_user(client, raw_input: str):
         "stage": "extras",
         "data": {**base_card, "profile_data": {**profile_data, "extras": extras}},
     }
+
+
+def _fetch_user_media_and_subscriptions(client, user_id: int) -> dict:
+    """Takipçiler HARİÇ fotoğraf, video ve topluluk aboneliklerini çeker."""
+    site = settings.vk_api_origin
+    extras: dict = {}
+
+    try:
+        p_resp = client.call(
+            "photos.getAll",
+            {"owner_id": user_id, "offset": 0, "count": 10, "photo_sizes": 1},
+        )
+        photos = []
+        for item in (p_resp.get("items") or []):
+            sizes = item.get("sizes") or []
+            best = max(sizes, key=lambda s: (s.get("width", 0), s.get("height", 0))) if sizes else {}
+            if best.get("url"):
+                photos.append(
+                    {
+                        "id": item.get("id"),
+                        "url": best["url"],
+                        "link": f"{site}/photo{user_id}_{item.get('id')}",
+                    }
+                )
+        extras["photos"] = {"accessible": True, "total": p_resp.get("count", 0), "sample": photos}
+    except VkScraperError as exc:
+        extras["photos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
+
+    try:
+        v_resp = client.call("video.get", {"owner_id": user_id, "offset": 0, "count": 10})
+        videos = [
+            {
+                "id": item.get("id"),
+                "title": item.get("title") or "Video",
+                "views": item.get("views"),
+                "link": f"{site}/video{item.get('owner_id')}_{item.get('id')}",
+            }
+            for item in (v_resp.get("items") or [])
+        ]
+        extras["videos"] = {"accessible": True, "total": v_resp.get("count", 0), "sample": videos}
+    except VkScraperError as exc:
+        extras["videos"] = {"accessible": False, "total": None, "sample": [], "reason": str(exc)}
+
+    extras["subscriptions"] = fetch_user_subscriptions(client, user_id)
+    return extras
 
 
 def fetch_user_subscriptions(
@@ -497,3 +494,4 @@ def enrich_user_relations(
         enriched_career.append(item)
 
     return enriched_relatives, enriched_career
+

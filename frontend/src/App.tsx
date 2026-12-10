@@ -2801,11 +2801,6 @@ const exportMeta = useMemo(
                       </div>
                     ))}
                   </div>
-                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                    <span className="chip chip-muted">Upsert: (source_id, vk_post_id)</span>
-                    <span className="chip chip-muted">Celery + Redis</span>
-                    <span className="chip chip-muted">Otomatik Retry: 3x</span>
-                  </div>
                 </div>
               </div>
 

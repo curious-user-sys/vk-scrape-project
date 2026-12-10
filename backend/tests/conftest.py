@@ -1,5 +1,6 @@
-from fastapi.testclient import TestClient
+
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
@@ -18,13 +19,10 @@ def _compile_jsonb_sqlite(type_, compiler, **kw):
 @pytest.fixture()
 def db():
     engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
     Base.metadata.create_all(bind=engine)
-    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    session = TestingSessionLocal()
+    session = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
     try:
         yield session
     finally:
@@ -33,7 +31,10 @@ def db():
 
 
 @pytest.fixture()
-def client(db):
+def client(db, monkeypatch):
+    # Uygulama açılışındaki temizlik gerçek PostgreSQL'e gitmesin
+    monkeypatch.setattr("app.main.cleanup_stale_runs", lambda *a, **k: 0)
+
     def _override_get_db():
         yield db
 

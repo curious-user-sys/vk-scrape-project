@@ -1,18 +1,9 @@
 # app/models/vk.py
 from datetime import datetime, timezone
-from sqlalchemy import (
-    Boolean,
-    DateTime,
-    ForeignKey,
-    Index,
-    Integer,
-    String,
-    Text,
-    UniqueConstraint,
-)
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-from app.db.session import Base
 from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.session import Base
 from sqlalchemy.dialects.postgresql import JSONB
 
 
@@ -126,3 +117,5 @@ class Comment(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     post: Mapped["Post"] = relationship("Post", back_populates="comments")
+
+

@@ -11,10 +11,12 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.db.session import SessionLocal
 from app.exceptions.exceptions import VkNotFoundError
-from app.models.vk import Comment, Post, Source, utcnow
+from app.models.vk import Comment, Post, Source
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_all_comments, fetch_comments
+from app.core.config import settings
 from app.services.jsonl_exporter import append_comments_jsonl
+from app.services.upserts import upsert_comments  # noqa: F401  (toplu upsert)
 
 logger = logging.getLogger(__name__)
 
@@ -108,58 +110,6 @@ def get_post_detail(db: Session, post_id: int) -> dict:
         "first_seen_at": post.first_seen_at,
         "last_seen_at": post.last_seen_at,
     }
-
-
-def upsert_comments(
-    db: Session, post_id: int, comments_data: list[dict]
-) -> tuple[int, int]:
-    """Yorum ve alt yorumları (post_id, vk_comment_id) üzerinden ekler veya günceller."""
-    now = utcnow()
-    added = 0
-    updated = 0
-
-    for item in comments_data:
-        vk_comment_id = item["vk_comment_id"]
-        existing = (
-            db.query(Comment)
-            .filter(Comment.post_id == post_id, Comment.vk_comment_id == vk_comment_id)
-            .first()
-        )
-        if existing:
-            existing.parent_vk_comment_id = item.get("parent_vk_comment_id")
-            existing.reply_to_vk_comment_id = item.get("reply_to_vk_comment_id")
-            existing.reply_to_vk_user_id = item.get("reply_to_vk_user_id")
-            existing.from_id = item.get("from_id")
-            existing.author_name = item.get("author_name")
-            existing.text = item.get("text")
-            existing.published_at = item["published_at"]
-            existing.likes_count = item.get("likes_count", 0)
-            existing.attachments = item.get("attachments")
-            existing.thread_count = item.get("thread_count", 0)
-            existing.last_seen_at = now
-            updated += 1
-        else:
-            db.add(
-                Comment(
-                    post_id=post_id,
-                    vk_comment_id=vk_comment_id,
-                    parent_vk_comment_id=item.get("parent_vk_comment_id"),
-                    reply_to_vk_comment_id=item.get("reply_to_vk_comment_id"),
-                    reply_to_vk_user_id=item.get("reply_to_vk_user_id"),
-                    from_id=item.get("from_id"),
-                    author_name=item.get("author_name"),
-                    text=item.get("text"),
-                    published_at=item["published_at"],
-                    likes_count=item.get("likes_count", 0),
-                    attachments=item.get("attachments"),
-                    thread_count=item.get("thread_count", 0),
-                    first_seen_at=now,
-                    last_seen_at=now,
-                )
-            )
-            added += 1
-
-    return added, updated
 
 
 def sync_comments(
@@ -257,6 +207,7 @@ def _sync_single_post_all_comments(
             post_id=post.vk_post_id,
             page_size=100,
             thread_items_count=10,
+            max_page_workers=settings.comment_page_workers,
         )
 
         flat_items = fetched["flat_comments"]
@@ -366,3 +317,4 @@ def sync_missing_comments_batch(
         "added": total_added,
         "updated": total_updated,
     }
+

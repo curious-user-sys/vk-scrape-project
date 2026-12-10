@@ -62,3 +62,4 @@ def search_communities(client, query: str, count: int = 8) -> list[dict]:
             }
         )
     return results
+
