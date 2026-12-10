@@ -2,7 +2,7 @@
 """
 Anonim VK token havuzu.
 
-Politika (eski koddaki 'uses < 3' kuralının yerine, açık ve tek cümlelik):
+Politika:
   * Havuz dolu değilse ve son üretimden bu yana min_mint_interval geçtiyse -> YENİ token üret.
   * Aksi halde mevcut token'lar arasında round-robin dolaş; cooldown'dakileri atla.
   * Token şu üç durumda havuzdan çıkar: süresi dolar, invalidate() edilir. Kullanım sayısı
@@ -42,8 +42,8 @@ class AnonTokenPool:
         self.min_mint_interval = max(0.0, min_mint_interval)
         self._clock = clock
         self._sleep = sleep
-        self._lock = threading.Lock()        # _entries ve _cursor'u korur (kısa tutulur)
-        self._mint_lock = threading.Lock()   # aynı anda tek üretim (HTTP isteği uzun sürer)
+        self._lock = threading.Lock()        # _entries ve _cursor'u korur
+        self._mint_lock = threading.Lock()   # aynı anda tek üretim
         self._entries: list[TokenEntry] = []
         self._cursor = 0
         self._last_mint = float("-inf")

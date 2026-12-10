@@ -1,6 +1,6 @@
 # app/tasks/manager.py
 """
-Uygulama içi arka plan iş kuyruğu (Celery/Redis olmadan).
+Uygulama içi arka plan iş kuyruğu
 
 Yapı: producer-consumer.
   * Üretici: route'lar ve (thread içinden) servisler -> enqueue()
