@@ -7,7 +7,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { api } from "./api";
+import { api, fetchExportPreview } from "./api";
 import type {
   BackendCommentItem,
   CommunitySearchItem,
@@ -28,7 +28,7 @@ import "./App.css";
 type ThemeMode = "light" | "dark";
 type WorkspaceView = "dashboard" | "explorer" | "sources" | "collector" | "export";
 type DetaylarıTab = "overview" | "followers" | "matrix";
-type JsonlTab = "posts" | "comments" | "users" | "followers";
+type JsonlTab = "users" | "communities" | "posts";
 type ExplorerSort = "newest" | "oldest" | "likes" | "views";
 type CollectorScope = "community" | "user" | "all";
 type ExportKey = "communities" | "users" | "posts" | "comments" | "followers";
@@ -200,7 +200,7 @@ const getInitialExportDir = (): string => {
   try {
     return localStorage.getItem("vk_jsonl_export_dir") || "";
   } catch {
-    return "";
+    return "./Desktop/vk_exports";
   }
 };
 
@@ -1375,8 +1375,6 @@ const exportMeta = useMemo(
       { k: "communities" as ExportKey, label: "Topluluklar", file: "communities.jsonl", rows: exportStats.communities, kb: 0.9 },
       { k: "users" as ExportKey, label: "Kişi Profilleri", file: "users.jsonl", rows: exportStats.users, kb: 1.2 },
       { k: "posts" as ExportKey, label: "Gönderiler", file: "posts.jsonl", rows: exportStats.posts, kb: 1.8 },
-      { k: "comments" as ExportKey, label: "Yorumlar & Yanıtlar", file: "comments.jsonl", rows: exportStats.comments, kb: 0.65 },
-      { k: "followers" as ExportKey, label: "Takipçiler", file: "followers.jsonl", rows: exportStats.followers, kb: 0.42 },
     ],
     [exportStats]
   );
@@ -1396,76 +1394,53 @@ const exportMeta = useMemo(
     };
   }, [exportMeta, exportChecks]);
 
-  const jsonlPreviewText = useMemo(() => {
-    if (jsonlTab === "posts") {
-      const sample = (posts?.items || []).slice(0, 2);
-      if (sample.length) {
-        return sample
-          .map((p) =>
-            JSON.stringify({
-              vk_post_id: p.vk_post_id,
-              source: p.source_title,
-              published_at: p.published_at,
-              likes: p.likes_count,
-              comments: p.comments_count,
-              views: p.views_count,
-              text: (p.text_preview || "").slice(0, 90),
-            })
-          )
-          .join("\n");
+  const [exportSamples, setExportSamples] = useState<Record<JsonlTab, string[]>>({
+  users: [],
+  communities: [],
+  posts: [],
+});
+const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+
+useEffect(() => {
+  let cancelled = false;
+  setIsLoadingPreview(true);
+
+  fetchExportPreview(3)
+    .then((data) => {
+      if (!cancelled) {
+        setExportSamples({
+          users: data.users ?? [],
+          communities: data.communities ?? [],
+          posts: data.posts ?? [],
+        });
       }
-      return '{"vk_post_id":849201,"source":"gazeta","published_at":"2026-12-09T10:45:00Z","likes":412,"comments":28,"views":28400,"text":"..."}';
-    }
-    if (jsonlTab === "users") {
-      const sample = users.slice(0, 2);
-      if (sample.length) {
-        return sample
-          .map((u) =>
-            JSON.stringify({
-              vk_owner_id: u.vk_owner_id,
-              screen_name: u.screen_name,
-              title: u.title,
-              is_closed: u.is_closed,
-              followers_count: u.profile_data?.followers_count ?? null,
-              city: u.profile_data?.city ?? null,
-            })
-          )
-          .join("\n");
+    })
+    .catch(() => {
+      if (!cancelled) {
+        setExportSamples({ users: [], communities: [], posts: [] });
       }
-      return '{"vk_owner_id":1,"screen_name":"durov","title":"Павел Дуров","is_closed":false,"followers_count":5842100,"city":"Dubai"}';
-    }
-    if (jsonlTab === "comments") {
-      const sample = commentsList.slice(0, 2);
-      if (sample.length) {
-        return sample
-          .map((c) =>
-            JSON.stringify({
-              vk_comment_id: c.vk_comment_id,
-              parent_vk_comment_id: c.parent_vk_comment_id ?? null,
-              author: c.author_name,
-              likes: c.likes_count,
-              text: (c.text || "").slice(0, 90),
-            })
-          )
-          .join("\n");
+    })
+    .finally(() => {
+      if (!cancelled) {
+        setIsLoadingPreview(false);
       }
-      return '{"vk_comment_id":51042,"post_id":849201,"author":"...","likes":19,"thread_count":1,"text":"..."}';
-    }
-    const sample = dbFollowers.slice(0, 2);
-    if (sample.length) {
-      return sample
-        .map((f) =>
-          JSON.stringify({
-            vk_user_id: f.id,
-            full_name: f.name || `id${f.id}`,
-            is_following: f.is_following !== false,
-            unfollowed_at: f.unfollowed_at ?? null,
-          })
-        )
-        .join("\n");
-    }
-    return '{"source_id":4,"vk_user_id":4829104,"full_name":"...","is_following":false,"unfollowed_at":"2026-12-08T19:12:00Z"}';
-  }, [jsonlTab, posts, users, commentsList, dbFollowers]);
+    });
+
+  return () => {
+    cancelled = true;
+  };
+}, [exportStats]);
+
+const jsonlPreviewText = useMemo(() => {
+  if (isLoadingPreview) {
+    return "// Veritabanından örnek kayıtlar yükleniyor...";
+  }
+  const lines = exportSamples[jsonlTab] ?? [];
+  if (!lines.length) {
+    return `// Veritabanında '${jsonlTab}' koleksiyonuna ait kayıt bulunamadı.`;
+  }
+  return lines.join("\n");
+}, [exportSamples, isLoadingPreview, jsonlTab]);
 
   // Komut paleti (proposal ile birebir)
   const commands = useMemo(
@@ -1490,6 +1465,8 @@ const exportMeta = useMemo(
 
   // Kişi Detayları türetilmiş verileri
   const userProfile = selectedUser?.profile_data ?? null;
+  const isSelectedCommunity = selectedUser?.source_type === "community";
+  const commProfile = (isSelectedCommunity ? (selectedUser?.profile_data ?? {}) : {}) as Record<string, any>;
   const userExtras = userProfile?.extras ?? null;
   const getListEntries = <T,>(block?: { items?: T[]; sample?: T[] } | null): T[] => {
     if (!block) return [];
@@ -2519,9 +2496,26 @@ const exportMeta = useMemo(
                 {visibleSources.map((s) => {
                   const grad = getGradient(s.id);
                   const prog = progressMap[s.id];
+                  const coverUrl = (s.profile_data as Record<string, any> | null)?.cover_url;
+                  const activity = (s.profile_data as Record<string, any> | null)?.activity;
+                  const membersCount =
+                    (s.profile_data as Record<string, any> | null)?.members_count ??
+                    s.profile_data?.followers_count;
+
                   return (
                     <div className={`src-card ${s.is_active ? "" : "paused"}`} key={s.id}>
-                      <div className="src-cover" style={{ background: grad, opacity: 0.88 }} />
+                      <div
+                        className="src-cover"
+                        style={
+                          coverUrl
+                            ? {
+                                backgroundImage: `url(${coverUrl})`,
+                                backgroundSize: "cover",
+                                backgroundPosition: "center",
+                              }
+                            : { background: grad, opacity: 0.88 }
+                        }
+                      />
                       <div className="src-body">
                         <div className="src-avatar-row">
                           <div
@@ -2534,7 +2528,10 @@ const exportMeta = useMemo(
                               getInitials(s.title)
                             )}
                             {s.profile_data?.is_online && (
-                              <span className="online-pin" style={{ width: 12, height: 12, borderColor: "var(--surface)" }} />
+                              <span
+                                className="online-pin"
+                                style={{ width: 12, height: 12, borderColor: "var(--surface)" }}
+                              />
                             )}
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: "8px", paddingBottom: "2px" }}>
@@ -2555,7 +2552,9 @@ const exportMeta = useMemo(
                             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {s.title}
                             </span>
-                            {s.profile_data?.is_verified && <VerifiedIcon />}
+                            {(s.profile_data?.is_verified || (s.profile_data as Record<string, any> | null)?.verified) && (
+                              <VerifiedIcon />
+                            )}
                           </div>
                           <a
                             href={s.url}
@@ -2563,7 +2562,8 @@ const exportMeta = useMemo(
                             rel="noreferrer"
                             style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}
                           >
-                            @{s.screen_name || (s.source_type === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)} • id {s.vk_owner_id}
+                            @{s.screen_name || (s.source_type === "user" ? `id${s.vk_owner_id}` : s.vk_owner_id)} • id{" "}
+                            {s.vk_owner_id}
                           </a>
                         </div>
 
@@ -2571,29 +2571,34 @@ const exportMeta = useMemo(
                           {s.sync_status === "pending" || s.sync_status === "processing" ? (
                             <span className="chip chip-accent">Senkronize ediliyor</span>
                           ) : s.sync_status === "failed" ? (
-                            <span className="chip chip-danger" title={s.sync_error || ""}>Senkron hatası</span>
+                            <span className="chip chip-danger" title={s.sync_error || ""}>
+                              Senkron hatası
+                            </span>
                           ) : (
-                            <span className="chip chip-success"><CheckIcon /> Hazır</span>
+                            <span className="chip chip-success">
+                              <CheckIcon /> Hazır
+                            </span>
                           )}
-                          {s.source_type === "user" ? (
-                            s.is_closed ? (
-                              <span className="chip chip-warning"><LockIcon /> Kapalı Profil</span>
-                            ) : (
-                              <span className="chip chip-muted">Açık Profil</span>
-                            )
+
+                          {s.is_closed ? (
+                            <span className="chip chip-warning">
+                              <LockIcon /> {s.source_type === "user" ? "Kapalı Profil" : "Kapalı Topluluk"}
+                            </span>
                           ) : (
-                            <span className="chip chip-muted">Son kontrol: {fmtDate(s.updated_at)}</span>
+                            <span className="chip chip-muted">
+                              {s.source_type === "user" ? "Açık Profil" : "Açık Topluluk"}
+                            </span>
+                          )}
+
+                          {s.source_type === "community" && activity && (
+                            <span className="chip chip-muted">{activity}</span>
                           )}
                         </div>
 
                         <div className="stat-strip" style={{ gridTemplateColumns: "1fr 1fr" }}>
                           <div className="stat-cell">
-                            <span>{s.source_type === "community" ? "Kayıt Tarihi" : "Takipçi"}</span>
-                            <strong style={s.source_type === "community" ? { fontSize: "12.5px" } : undefined}>
-                              {s.source_type === "community"
-                                ? fmtDate(s.created_at)
-                                : fmt(s.profile_data?.followers_count)}
-                            </strong>
+                            <span>{s.source_type === "community" ? "Üye" : "Takipçi"}</span>
+                            <strong>{fmt(s.source_type === "community" ? membersCount : s.profile_data?.followers_count)}</strong>
                           </div>
                           <div className="stat-cell">
                             <span>Arşiv Gönderi</span>
@@ -2603,10 +2608,20 @@ const exportMeta = useMemo(
 
                         {prog && (
                           <div>
-                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11.5px", color: "var(--text-3)", marginBottom: "4px" }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                fontSize: "11.5px",
+                                color: "var(--text-3)",
+                                marginBottom: "4px",
+                              }}
+                            >
                               <span>{STATUS_LABELS[prog.status] || prog.status}</span>
                               <span style={{ fontFamily: "var(--font-mono)" }}>
-                                {prog.target != null ? `${prog.fetched}/${prog.target} (%${prog.percent})` : `${prog.fetched} gönderi`}
+                                {prog.target != null
+                                  ? `${prog.fetched}/${prog.target} (%${prog.percent})`
+                                  : `${prog.fetched} gönderi`}
                               </span>
                             </div>
                             <div className="prog-track" style={{ height: "5px" }}>
@@ -2616,40 +2631,25 @@ const exportMeta = useMemo(
                         )}
 
                         <div style={{ display: "flex", gap: "7px", marginTop: "auto" }}>
-                          {s.source_type === "user" ? (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-sm"
-                                style={{ flex: 1 }}
-                                onClick={() => setSelectedUser(s)}
-                              >
-                                Profil Detayları & Takipçiler
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-icon"
-                                title="Profili Güncelle"
-                                disabled={syncingProfileId === s.id}
-                                onClick={() => void handleSyncProfile(s)}
-                              >
-                                <RefreshIcon />
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              style={{ flex: 1 }}
-                              onClick={() => {
-                                setSourceId(String(s.id));
-                                setPage(1);
-                                setView("explorer");
-                              }}
-                            >
-                              Gönderileri İncele
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            style={{ flex: 1 }}
+                            onClick={() => setSelectedUser(s)}
+                          >
+                            {s.source_type === "community"
+                              ? "Topluluk Detayları & Üyeler"
+                              : "Profil Detayları & Takipçiler"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-icon"
+                            title={s.source_type === "community" ? "Topluluk Bilgilerini Güncelle" : "Profili Güncelle"}
+                            disabled={syncingProfileId === s.id}
+                            onClick={() => void handleSyncProfile(s)}
+                          >
+                            <RefreshIcon />
+                          </button>
                           <button
                             type="button"
                             className="btn btn-sm btn-icon"
@@ -3100,21 +3100,10 @@ const exportMeta = useMemo(
                       <div className="chart-title">Canlı JSONL Önizleyici</div>
                       <div className="chart-sub">Dosya bazlı çıktı şemasını inceleyin</div>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ flexShrink: 0 }}
-                      onClick={() => {
-                        navigator.clipboard?.writeText(jsonlPreviewText).catch(() => {});
-                        toast(`${jsonlTab}.jsonl örneği panoya kopyalandı.`, "success");
-                      }}
-                    >
-                      Kopyala
-                    </button>
                   </div>
 
                   <div className="code-tabs" style={{ overflowX: "auto", maxWidth: "100%" }}>
-                    {(["posts", "comments", "users", "followers"] as JsonlTab[]).map((tab) => (
+                    {(["users", "communities", "posts"] as JsonlTab[]).map((tab) => (
                       <button
                         key={tab}
                         type="button"
@@ -3152,14 +3141,22 @@ const exportMeta = useMemo(
       {/* BACKDROP */}
       <div className={`backdrop ${anyOverlayOpen ? "open" : ""}`} onClick={closeOverlays} />
 
-      {/* USER PROFILE Detayları DRAWER */}
+{/* KİŞİ & TOPLULUK DETAYLARI DRAWER */}
       <aside className={`drawer ${selectedUser ? "open" : ""}`}>
         {selectedUser && (
           <>
             <div className="inspector-head">
               <div>
-                <div style={{ fontSize: "11px", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", color: "var(--text-3)" }}>
-                  Kişi Detayları • owner_id {selectedUser.vk_owner_id}
+                <div
+                  style={{
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.07em",
+                    color: "var(--text-3)",
+                  }}
+                >
+                  {isSelectedCommunity ? "Topluluk Detayları" : "Kişi Detayları"} • owner_id {selectedUser.vk_owner_id}
                 </div>
                 <h3 style={{ fontSize: "15.5px", fontWeight: 700 }}>{selectedUser.title}</h3>
               </div>
@@ -3174,8 +3171,26 @@ const exportMeta = useMemo(
             </div>
 
             <div className="inspector-body">
+              {isSelectedCommunity && commProfile.cover_url && (
+                <div
+                  style={{
+                    width: "100%",
+                    height: "118px",
+                    borderRadius: "12px",
+                    backgroundImage: `url(${commProfile.cover_url})`,
+                    backgroundSize: "cover",
+                    backgroundPosition: "center",
+                    border: "1px solid var(--border)",
+                    flexShrink: 0,
+                  }}
+                />
+              )}
+
               <div style={{ display: "flex", alignItems: "center", gap: "14px" }}>
-                <div className="src-avatar-lg round" style={{ background: getGradient(selectedUser.id), borderColor: "var(--border-strong)" }}>
+                <div
+                  className={`src-avatar-lg ${isSelectedCommunity ? "" : "round"}`}
+                  style={{ background: getGradient(selectedUser.id), borderColor: "var(--border-strong)" }}
+                >
                   {userProfile?.photo ? (
                     <img src={userProfile.photo} alt={selectedUser.title} />
                   ) : (
@@ -3184,18 +3199,37 @@ const exportMeta = useMemo(
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontWeight: 700, fontSize: "16px", display: "flex", alignItems: "center", gap: "5px" }}>
-                    {selectedUser.title} {userProfile?.is_verified && <VerifiedIcon />}
+                    {selectedUser.title} {(userProfile?.is_verified || commProfile.verified) && <VerifiedIcon />}
                   </div>
                   <div style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
-                    @{selectedUser.screen_name || `id${selectedUser.vk_owner_id}`}
+                    @{selectedUser.screen_name || (isSelectedCommunity ? `club${Math.abs(selectedUser.vk_owner_id)}` : `id${selectedUser.vk_owner_id}`)}
                   </div>
                   <div style={{ marginTop: "6px", display: "flex", gap: "6px", flexWrap: "wrap" }}>
                     {selectedUser.is_closed ? (
-                      <span className="chip chip-warning"><LockIcon /> Kapalı Profil</span>
+                      <span className="chip chip-warning">
+                        <LockIcon /> {isSelectedCommunity ? "Kapalı Topluluk" : "Kapalı Profil"}
+                      </span>
                     ) : (
-                      <span className="chip chip-success">Açık Profil</span>
+                      <span className="chip chip-success">
+                        {isSelectedCommunity ? "Açık Topluluk" : "Açık Profil"}
+                      </span>
                     )}
-                    <span className="chip chip-muted">{fmt(userProfile?.followers_count)} takipçi</span>
+                    <span className="chip chip-muted">
+                      {fmt(isSelectedCommunity ? (commProfile.members_count ?? userProfile?.followers_count) : userProfile?.followers_count)}{" "}
+                      {isSelectedCommunity ? "üye" : "takipçi"}
+                    </span>
+                    {isSelectedCommunity && commProfile.type && (
+                      <span className="chip chip-muted">
+                        {commProfile.type === "page"
+                          ? "Sayfa"
+                          : commProfile.type === "group"
+                          ? "Grup"
+                          : commProfile.type === "event"
+                          ? "Etkinlik"
+                          : commProfile.type}
+                      </span>
+                    )}
+                    {isSelectedCommunity && commProfile.trending && <span className="chip chip-accent">Trend</span>}
                   </div>
                 </div>
                 <button
@@ -3204,40 +3238,400 @@ const exportMeta = useMemo(
                   disabled={syncingProfileId === selectedUser.id}
                   onClick={() => void handleSyncProfile(selectedUser)}
                 >
-                  <RefreshIcon /> Yenile
+                  <RefreshIcon /> {syncingProfileId === selectedUser.id ? "Güncelleniyor..." : "Yenile"}
                 </button>
               </div>
 
               <div className="tabs">
-                <button type="button" className={`tab ${DetaylarıTab === "overview" ? "active" : ""}`} onClick={() => setDetaylarıTab("overview")}>
-                  Profil Bilgileri
+                <button
+                  type="button"
+                  className={`tab ${DetaylarıTab === "overview" ? "active" : ""}`}
+                  onClick={() => setDetaylarıTab("overview")}
+                >
+                  {isSelectedCommunity ? "Topluluk Bilgileri" : "Profil Bilgileri"}
                 </button>
-                <button type="button" className={`tab ${DetaylarıTab === "followers" ? "active" : ""}`} onClick={() => setDetaylarıTab("followers")}>
-                  Takipçiler & Çıkanlar
+                <button
+                  type="button"
+                  className={`tab ${DetaylarıTab === "followers" ? "active" : ""}`}
+                  onClick={() => setDetaylarıTab("followers")}
+                >
+                  {isSelectedCommunity ? "Üyeler" : "Takipçiler"}
                 </button>
-                <button type="button" className={`tab ${DetaylarıTab === "matrix" ? "active" : ""}`} onClick={() => setDetaylarıTab("matrix")}>
+                <button
+                  type="button"
+                  className={`tab ${DetaylarıTab === "matrix" ? "active" : ""}`}
+                  onClick={() => setDetaylarıTab("matrix")}
+                >
                   API Erişim Matrisi
                 </button>
               </div>
 
-              {DetaylarıTab === "overview" && (
+              {/* SEKME 1A: TOPLULUK BİLGİLERİ */}
+              {DetaylarıTab === "overview" && isSelectedCommunity && (
                 <>
                   {selectedUser.is_closed && (
-                    <div style={{ padding: "12px 14px", borderRadius: "10px", background: "var(--warning-soft)", border: "1px solid var(--warning-border)", fontSize: "12.5px", color: "var(--text-2)" }}>
+                    <div
+                      style={{
+                        padding: "12px 14px",
+                        borderRadius: "10px",
+                        background: "var(--warning-soft)",
+                        border: "1px solid var(--warning-border)",
+                        fontSize: "12.5px",
+                        color: "var(--text-2)",
+                      }}
+                    >
+                      Kapalı topluluk: temel topluluk bilgileri, yöneticiler ve üye sayısı alınabilir; duvar gönderileri ve medya kısıtlı olabilir.
+                    </div>
+                  )}
+
+                  <div className="kv-grid">
+                    <KvItem label="Kategori / Alan" value={commProfile.activity} showEmpty />
+                    <KvItem
+                      label="Tür / Gizlilik"
+                      value={[commProfile.type, commProfile.privacy].filter(Boolean).join(" · ") || null}
+                      showEmpty
+                    />
+                    <KvItem
+                      label="Şehir / Ülke"
+                      value={
+                        hasMeaningfulValue(commProfile.city) || hasMeaningfulValue(commProfile.country)
+                          ? [commProfile.city, commProfile.country].filter(Boolean).join(" / ")
+                          : null
+                      }
+                      showEmpty
+                    />
+                    <KvItem
+                      label="Web Sitesi"
+                      value={commProfile.site}
+                      showEmpty
+                      customRender={
+                        commProfile.site ? (
+                          <a
+                            href={/^https?:\/\//i.test(commProfile.site) ? commProfile.site : `https://${commProfile.site}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: "var(--accent)", wordBreak: "break-all" }}
+                          >
+                            {commProfile.site}
+                          </a>
+                        ) : (
+                          "—"
+                        )
+                      }
+                    />
+                    <KvItem label="Telefon" value={commProfile.phone} showEmpty />
+                    <KvItem label="Çalışma Durumu" value={commProfile.open_status} showEmpty />
+                    <KvItem label="Duvar Modu" value={commProfile.wall_mode} showEmpty />
+                    <KvItem label="Yaş Sınırı" value={commProfile.age_limits} showEmpty />
+                    <KvItem
+                      label="Durum"
+                      value={commProfile.status}
+                      showEmpty
+                      full
+                      customRender={
+                        hasMeaningfulValue(commProfile.status) ? (
+                          <ExpandableText text={fmtFieldText(commProfile.status, "")} limit={140} />
+                        ) : (
+                          "—"
+                        )
+                      }
+                    />
+                    <KvItem
+                      label="Açıklama"
+                      value={commProfile.description}
+                      showEmpty
+                      full
+                      customRender={
+                        hasMeaningfulValue(commProfile.description) ? (
+                          <ExpandableText text={fmtFieldText(commProfile.description, "")} limit={220} />
+                        ) : (
+                          "—"
+                        )
+                      }
+                    />
+                  </div>
+                  
+                {/* ŞUBE ADRESLERİ */}
+                  {Array.isArray(commProfile.addresses_items) && commProfile.addresses_items.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                      <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)" }}>
+                        Adresler & Şubeler ({commProfile.addresses_items.length})
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                        {commProfile.addresses_items.map((a: any, idx: number) => (
+                          <div
+                            key={a.id ?? idx}
+                            style={{
+                              padding: "10px 12px",
+                              borderRadius: "10px",
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "4px",
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                              <strong style={{ fontSize: "13px", color: "var(--text-1)" }}>
+                                {a.address || a.title || "Adres"}
+                              </strong>
+                              {a.open_status && (
+                                <span className="chip chip-success" style={{ flexShrink: 0 }}>
+                                  {a.open_status}
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                              {[a.city, a.country, a.metro ? `Metro: ${a.metro}` : null].filter(Boolean).join(" • ")}
+                            </div>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginTop: "2px" }}>
+                              <span style={{ fontSize: "11.5px", color: "var(--accent)", fontFamily: "var(--font-mono)" }}>
+                                {a.phone || ""}
+                              </span>
+                              {a.latitude != null && a.longitude != null && (
+                                <a
+                                  href={`https://maps.google.com/?q=${a.latitude},${a.longitude}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={{ fontSize: "11.5px", color: "var(--text-2)", textDecoration: "none" }}
+                                >
+                                  Haritada Aç ↗
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* YÖNETİCİLER & İLETİŞİM */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                    <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)" }}>
+                      Yöneticiler & İletişim ({Array.isArray(commProfile.contacts) ? commProfile.contacts.length : 0})
+                    </div>
+                    {Array.isArray(commProfile.contacts) && commProfile.contacts.length > 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                        {commProfile.contacts.map((c: any, idx: number) => (
+                          <div
+                            key={c.contact_id ?? c.user_id ?? idx}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "10px",
+                              padding: "10px 12px",
+                              borderRadius: "10px",
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border)",
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: 34,
+                                height: 34,
+                                borderRadius: "50%",
+                                overflow: "hidden",
+                                background: getGradient(Number(c.user_id || idx + 1)),
+                                display: "grid",
+                                placeItems: "center",
+                                fontSize: "12px",
+                                fontWeight: 700,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {c.photo ? (
+                                <img src={c.photo} alt={c.name || "Yönetici"} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                              ) : (
+                                getInitials(c.name || c.desc || "Y")
+                              )}
+                            </div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontSize: "13px", fontWeight: 600 }}>
+                                {c.url ? (
+                                  <a href={c.url} target="_blank" rel="noreferrer" style={{ color: "var(--text-1)" }}>
+                                    {c.name || `id${c.user_id}`}
+                                  </a>
+                                ) : (
+                                  <span>{c.name || (c.user_id ? `id${c.user_id}` : "İletişim")}</span>
+                                )}
+                              </div>
+                              {c.desc && <div style={{ fontSize: "12px", color: "var(--text-3)" }}>{c.desc}</div>}
+                              {(c.email || c.phone) && (
+                                <div style={{ fontSize: "11.5px", color: "var(--accent)", fontFamily: "var(--font-mono)", marginTop: "2px" }}>
+                                  {[c.email, c.phone].filter(Boolean).join(" • ")}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                        Kayıtlı yönetici veya iletişim bilgisi yok (verileri çekmek için Yenile butonuna basın).
+                      </div>
+                    )}
+                  </div>
+
+                  {/* BAĞLANTILAR (LINKS) */}
+                  {Array.isArray(commProfile.links) && commProfile.links.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                      <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)" }}>
+                        Bağlantılar ({commProfile.links.length})
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                        {commProfile.links.map((l: any, idx: number) => (
+                          <a
+                            key={l.id ?? idx}
+                            href={l.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "10px",
+                              padding: "9px 11px",
+                              borderRadius: "10px",
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border)",
+                              textDecoration: "none",
+                              color: "inherit",
+                            }}
+                          >
+                            {l.photo_50 && (
+                              <img src={l.photo_50} alt={l.name || ""} style={{ width: 28, height: 28, borderRadius: "6px", objectFit: "cover" }} />
+                            )}
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-1)" }}>
+                                {l.name || l.url}
+                              </div>
+                              {l.desc && <div style={{ fontSize: "11.5px", color: "var(--text-3)" }}>{l.desc}</div>}
+                            </div>
+                            <ExtIcon />
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* MEDYA (FOTOĞRAF & VİDEO) */}
+                  {(photoEntries.length > 0 || videoEntries.length > 0) && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                      {photoEntries.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)", marginBottom: "6px" }}>
+                            Fotoğraflar ({fmt(userExtras?.photos?.total ?? photoEntries.length)})
+                          </div>
+                          <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "6px" }}>
+                            {photoEntries.map((p, idx) => (
+                              <a key={p.id ?? idx} href={p.link} target="_blank" rel="noreferrer">
+                                <img
+                                  src={p.url}
+                                  alt="Topluluk fotoğrafı"
+                                  style={{ width: "100%", aspectRatio: "1/1", objectFit: "cover", borderRadius: "8px", border: "1px solid var(--border)" }}
+                                />
+                              </a>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {videoEntries.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)", marginBottom: "6px" }}>
+                            Videolar ({fmt(userExtras?.videos?.total ?? videoEntries.length)})
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+                            {videoEntries.slice(0, 6).map((v, idx) => (
+                              <a
+                                key={v.id ?? idx}
+                                href={v.link}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  gap: "8px",
+                                  padding: "7px 10px",
+                                  borderRadius: "8px",
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border)",
+                                  fontSize: "12px",
+                                  color: "var(--text-2)",
+                                  textDecoration: "none",
+                                }}
+                              >
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{v.title}</span>
+                                <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-3)", flexShrink: 0 }}>
+                                  {v.views != null ? `${fmt(v.views)} izlenme` : "VK ↗"}
+                                </span>
+                              </a>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* TÜM EK ALANLAR */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+                    <button type="button" className="btn btn-sm" onClick={() => setShowAllProfileFields((v) => !v)}>
+                      {showAllProfileFields ? "Detaylı Alanları Gizle" : "Tüm Topluluk Alanlarını Göster"}
+                    </button>
+                  </div>
+
+                  {showAllProfileFields && (
+                    <div className="kv-grid">
+                      <KvItem label="Wiki Sayfası" value={commProfile.wiki_page} showEmpty />
+                      <KvItem label="Sabitli Gönderi ID" value={commProfile.fixed_post} showEmpty />
+                      <KvItem label="Ana Albüm ID" value={commProfile.main_album_id} showEmpty />
+                      <KvItem label="Kuruluş / Tarih Etiketi" value={commProfile.public_date_label || commProfile.start_date} showEmpty />
+                      <KvItem label="Konum / Adres" value={commProfile.place?.address || commProfile.place?.title} showEmpty />
+                      <KvItem
+                        label="Sayaçlar"
+                        value={
+                          commProfile.counters && Object.keys(commProfile.counters).length > 0
+                            ? Object.entries(commProfile.counters)
+                                .map(([k, v]) => `${k}: ${v}`)
+                                .join(", ")
+                            : null
+                        }
+                        showEmpty
+                        full
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* SEKME 1B: KİŞİ PROFİL BİLGİLERİ */}
+              {DetaylarıTab === "overview" && !isSelectedCommunity && (
+                <>
+                  {selectedUser.is_closed && (
+                    <div
+                      style={{
+                        padding: "12px 14px",
+                        borderRadius: "10px",
+                        background: "var(--warning-soft)",
+                        border: "1px solid var(--warning-border)",
+                        fontSize: "12.5px",
+                        color: "var(--text-2)",
+                      }}
+                    >
                       Kapalı profil: yalnızca temel açık profil alanları kaydedildi. Duvar, fotoğraf/video ve takipçi uç noktaları kısıtlıdır.
                     </div>
                   )}
 
                   <div className="kv-grid">
                     <KvItem
-  label="Şehir / Ülke"
-  value={
-    hasMeaningfulValue(userProfile?.city) || hasMeaningfulValue(userProfile?.country)
-      ? `${fmtFieldText(userProfile?.city)} (${fmtFieldText(userProfile?.country)})`
-      : null
-  }
-  showEmpty={showAllProfileFields && showEmptyFields}
-/><KvItem label="Doğum Tarihi" value={userProfile?.bdate} showEmpty />
+                      label="Şehir / Ülke"
+                      value={
+                        hasMeaningfulValue(userProfile?.city) || hasMeaningfulValue(userProfile?.country)
+                          ? `${fmtFieldText(userProfile?.city)} (${fmtFieldText(userProfile?.country)})`
+                          : null
+                      }
+                      showEmpty={showAllProfileFields && showEmptyFields}
+                    />
+                    <KvItem label="Doğum Tarihi" value={userProfile?.bdate} showEmpty />
                     <KvItem label="Meslek / Kurum" value={userProfile?.occupation} showEmpty />
                     <KvItem label="Eğitim" value={userProfile?.education || userProfile?.universities} showEmpty />
                     <KvItem
@@ -3253,19 +3647,17 @@ const exportMeta = useMemo(
                       showEmpty
                       full
                       customRender={
-                        hasMeaningfulValue(userProfile?.status)
-                          ? <ExpandableText text={fmtFieldText(userProfile?.status, "")} limit={140} />
-                          : "—"
+                        hasMeaningfulValue(userProfile?.status) ? (
+                          <ExpandableText text={fmtFieldText(userProfile?.status, "")} limit={140} />
+                        ) : (
+                          "—"
+                        )
                       }
                     />
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => setShowAllProfileFields((v) => !v)}
-                    >
+                    <button type="button" className="btn btn-sm" onClick={() => setShowAllProfileFields((v) => !v)}>
                       {showAllProfileFields ? "Detaylı Alanları Gizle" : "Tüm Profil Alanlarını Göster"}
                     </button>
                     {showAllProfileFields && (
@@ -3284,328 +3676,290 @@ const exportMeta = useMemo(
                       <KvItem label="Memleket" value={userProfile?.home_town} showEmpty={showEmptyFields} />
                       <KvItem label="Kızlık Soyadı" value={userProfile?.maiden_name} showEmpty={showEmptyFields} />
                       <KvItem label="İlişki Durumu" value={userProfile?.relation} showEmpty={showEmptyFields} />
-                      <KvItem label="Kariyer" value={userProfile?.career} showEmpty={showEmptyFields} full />
                       <KvItem
-                        label="Hakkında"
-                        value={userProfile?.about}
-                        showEmpty={showEmptyFields}
-                        full
-                        customRender={
-                          hasMeaningfulValue(userProfile?.about)
-                            ? <ExpandableText text={fmtFieldText(userProfile?.about, "")} limit={140} />
-                            : showEmptyFields ? "—" : null
-                        }
-                      />
-                      <KvItem
-                        label="Eş / Partner"
+                        label="İlişki Partneri"
                         value={userProfile?.relation_partner}
                         showEmpty={showEmptyFields}
                         customRender={
                           hasMeaningfulValue(userProfile?.relation_partner)
                             ? renderRelationPartner(userProfile?.relation_partner)
-                            : showEmptyFields ? "—" : null
+                            : undefined
                         }
                       />
                       <KvItem
-                        label="Yakınlar"
+                        label="Akrabalar"
                         value={userProfile?.relatives}
                         showEmpty={showEmptyFields}
                         full
                         customRender={
-                          hasMeaningfulValue(userProfile?.relatives)
-                            ? renderRelatives(userProfile?.relatives)
-                            : showEmptyFields ? "—" : null
+                          hasMeaningfulValue(userProfile?.relatives) ? renderRelatives(userProfile?.relatives) : undefined
                         }
                       />
+                      <KvItem label="Kariyer" value={userProfile?.career} showEmpty={showEmptyFields} full />
+                      <KvItem label="Hakkında" value={userProfile?.about} showEmpty={showEmptyFields} full />
                       <KvItem label="Web Sitesi" value={userProfile?.site} showEmpty={showEmptyFields} />
-                      <KvItem label="İletişim" value={userProfile?.contacts} showEmpty={showEmptyFields} />
-                      <KvItem label="Askerlik" value={userProfile?.military} showEmpty={showEmptyFields} />
-                      <KvItem label="Okullar" value={userProfile?.schools} showEmpty={showEmptyFields} full />
-                      <KvItem label="İlgi Alanları" value={userProfile?.interests} showEmpty={showEmptyFields} />
-                      <KvItem label="Aktiviteler" value={userProfile?.activities} showEmpty={showEmptyFields} />
-                      <KvItem label="Kitaplar" value={userProfile?.books} showEmpty={showEmptyFields} />
-                      <KvItem label="Filmler" value={userProfile?.movies} showEmpty={showEmptyFields} />
-                      <KvItem label="Müzik" value={userProfile?.music} showEmpty={showEmptyFields} />
-                      <KvItem label="Oyunlar" value={userProfile?.games} showEmpty={showEmptyFields} />
-                      <KvItem
-                        label="Alıntılar"
-                        value={userProfile?.quotes}
-                        showEmpty={showEmptyFields}
-                        full
-                        customRender={
-                          hasMeaningfulValue(userProfile?.quotes)
-                            ? <ExpandableText text={fmtFieldText(userProfile?.quotes, "")} limit={140} />
-                            : showEmptyFields ? "—" : null
-                        }
-                      />
+                      <KvItem label="İlgi Alanları" value={userProfile?.interests} showEmpty={showEmptyFields} full />
                     </div>
                   )}
-                </>
-              )}
-
-              {DetaylarıTab === "followers" && (
-                <>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
-                    <span style={{ fontSize: "12px", color: "var(--text-3)" }}>
-  Veritabanında {fmt(dbFollowersTotal)}
-  {userExtras?.followers?.total != null
-    ? ` / ${fmt(userExtras.followers.total)} erişilebilir takipçi`
-    : " takipçi"}{" "}
-  • Değişim izleme aktif
-</span>
-                    <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={onlyUnfollowed}
-                        onChange={(e) => { setOnlyUnfollowed(e.target.checked); setFollowerPage(1); }}
-                      />
-                      Sadece Takipten Çıkanlar
-                    </label>
-                  </div>
-
-                  <input
-                    className="input"
-                    type="search"
-                    placeholder="Takipçilerde isim veya link ara..."
-                    value={followerSearch}
-                    onChange={(e) => { setFollowerSearch(e.target.value); setFollowerPage(1); }}
-                  />
-
-                  {dbFollowers.length > 0 ? (
-                    <>
-                      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                        {dbFollowers.map((f) => {
-  const avatarUrl =
-    f.photo || (f as unknown as { photo_url?: string | null }).photo_url || null;
-  const initials = (f.name || "VK")
-    .split(" ")
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() || "")
-    .join("");
-
-  return (
-    <a
-      key={f.id}
-      href={f.url}
-      target="_blank"
-      rel="noreferrer"
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "12px",
-        padding: "10px 12px",
-        borderRadius: "10px",
-        background: "var(--bg-elevated)",
-        border: "1px solid var(--border)",
-        textDecoration: "none",
-        color: "inherit",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
-        {avatarUrl ? (
-          <img
-            src={avatarUrl}
-            alt={f.name}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              e.currentTarget.style.display = "none";
-              const fallback = e.currentTarget.nextElementSibling as HTMLElement | null;
-              if (fallback) fallback.style.display = "flex";
-            }}
-            style={{
-              width: "36px",
-              height: "36px",
-              borderRadius: "50%",
-              objectFit: "cover",
-              flexShrink: 0,
-              border: "1px solid var(--border)",
-            }}
-          />
-        ) : null}
-
-        <div
-          style={{
-            width: "36px",
-            height: "36px",
-            borderRadius: "50%",
-            background: "rgba(99, 102, 241, 0.16)",
-            color: "#a5b4fc",
-            fontSize: "12px",
-            fontWeight: 700,
-            display: avatarUrl ? "none" : "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-            border: "1px solid var(--border)",
-          }}
-        >
-          {initials || "VK"}
-        </div>
-
-        <div style={{ minWidth: 0 }}>
-          <div
-            style={{
-              fontWeight: 600,
-              fontSize: "13px",
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            {f.name}
-          </div>
-          <div
-            style={{
-              fontSize: "11.5px",
-              fontFamily: "var(--font-mono)",
-              color: "var(--text-3)",
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            @{f.url?.replace(/^https?:\/\/(www\.)?vk\.(com|ru)\//, "") || `id${f.id}`}
-          </div>
-        </div>
-      </div>
-
-      <span className={`chip ${f.is_following === false ? "chip-danger" : "chip-success"}`}>
-        {f.is_following === false ? "Takipten Çıktı" : "Takip Ediyor"}
-      </span>
-    </a>
-  );
-})}
-                      </div>
-
-                      {dbFollowersTotalPages > 1 && (
-                        <div className="pagination">
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={followerPage <= 1}
-                            onClick={() => setFollowerPage((p) => Math.max(1, p - 1))}
-                          >
-                            Önceki
-                          </button>
-                          <span style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
-                            Sayfa {followerPage} / {dbFollowersTotalPages}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={followerPage >= dbFollowersTotalPages}
-                            onClick={() => setFollowerPage((p) => Math.min(dbFollowersTotalPages, p + 1))}
-                          >
-                            Sonraki
-                          </button>
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <div style={{ padding: "28px", textAlign: "center", color: "var(--text-3)", background: "var(--bg-elevated)", borderRadius: "10px" }}>
-                      {selectedUser.is_closed
-                        ? "Kapalı profil olduğu için takipçi listesine erişilemiyor."
-                        : "Filtreye uyan kayıt yok."}
-                    </div>
-                  )}
-                </>
-              )}
-
-              {DetaylarıTab === "matrix" && (
-                <>
-                  <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
-                    VK Anonim API uç nokta erişilebilirlik durumu:
-                  </div>
-                  <div className="matrix-grid">
-                    {[
-                      { ep: "users.get", ok: Boolean(userProfile) },
-                      { ep: "wall.get", ok: !selectedUser.is_closed },
-                      { ep: "users.getFollowers", ok: Boolean(userExtras?.followers && userExtras.followers.accessible !== false && !userExtras.followers.error) },
-                      { ep: "photos.getAll", ok: Boolean(userExtras?.photos && userExtras.photos.accessible !== false && !userExtras.photos.error) },
-                      { ep: "video.get", ok: Boolean(userExtras?.videos && userExtras.videos.accessible !== false && !userExtras.videos.error) },
-                      { ep: "users.getSubscriptions", ok: Boolean(userExtras?.subscriptions && userExtras.subscriptions.accessible !== false && !userExtras.subscriptions.error) },
-                    ].map((m) => (
-                      <div className="matrix-item" key={m.ep}>
-                        <span>{m.ep}</span>
-                        <span className={`chip ${m.ok ? "chip-success" : "chip-danger"}`}>
-                          {m.ok ? "Açık" : "Kısıtlı"}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="kv-grid">
-                    <div className="kv">
-                      <span>Fotoğraflar</span>
-                      <strong>
-                        {selectedUser.is_closed
-                          ? "Kısıtlı"
-                          : `${fmt(userExtras?.photos?.total ?? photoEntries.length)} adet`}
-                      </strong>
-                    </div>
-                    <div className="kv">
-                      <span>Videolar</span>
-                      <strong>
-                        {selectedUser.is_closed
-                          ? "Kısıtlı"
-                          : `${fmt(userExtras?.videos?.total ?? videoEntries.length)} adet`}
-                      </strong>
-                    </div>
-                  </div>
 
                   {photoEntries.length > 0 && (
-                    <div style={{ display: "flex", gap: "7px", flexWrap: "wrap" }}>
-                      {photoEntries.slice(0, 12).map((ph, idx) => (
-                        <a key={`${ph.id}-${idx}`} href={ph.link} target="_blank" rel="noreferrer">
-                          <img
-                            src={ph.url}
-                            alt={ph.text || "Fotoğraf"}
-                            style={{ width: 68, height: 68, objectFit: "cover", borderRadius: 8, border: "1px solid var(--border)" }}
-                          />
-                        </a>
-                      ))}
+                    <div>
+                      <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)", marginBottom: "6px" }}>
+                        Fotoğraflar ({fmt(userExtras?.photos?.total ?? photoEntries.length)})
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "6px" }}>
+                        {photoEntries.map((p, idx) => (
+                          <a key={p.id ?? idx} href={p.link} target="_blank" rel="noreferrer">
+                            <img
+                              src={p.url}
+                              alt="Fotoğraf"
+                              style={{ width: "100%", aspectRatio: "1/1", objectFit: "cover", borderRadius: "8px", border: "1px solid var(--border)" }}
+                            />
+                          </a>
+                        ))}
+                      </div>
                     </div>
                   )}
 
                   {videoEntries.length > 0 && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                      <div style={{ fontSize: "12px", fontWeight: 700 }}>Videolar ({videoEntries.length})</div>
-                      {videoEntries.slice(0, 6).map((v, idx) => (
-                        <a key={`${v.id}-${idx}`} href={v.link} target="_blank" rel="noreferrer" className="matrix-item">
-                          <span style={{ fontFamily: "var(--font-sans)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {v.title}
-                          </span>
-                          {v.views != null && <span className="chip chip-muted">{fmt(v.views)}</span>}
-                        </a>
-                      ))}
+                    <div>
+                      <div style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)", marginBottom: "6px" }}>
+                        Videolar ({fmt(userExtras?.videos?.total ?? videoEntries.length)})
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
+                        {videoEntries.slice(0, 6).map((v, idx) => (
+                          <a
+                            key={v.id ?? idx}
+                            href={v.link}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              gap: "8px",
+                              padding: "7px 10px",
+                              borderRadius: "8px",
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border)",
+                              fontSize: "12px",
+                              color: "var(--text-2)",
+                              textDecoration: "none",
+                            }}
+                          >
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{v.title}</span>
+                            <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-3)", flexShrink: 0 }}>
+                              {v.views != null ? `${fmt(v.views)} izlenme` : "VK ↗"}
+                            </span>
+                          </a>
+                        ))}
+                      </div>
                     </div>
                   )}
 
                   {subGroupEntries.length > 0 && (
                     <div>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "7px" }}>
-                        <span style={{ fontSize: "12px", fontWeight: 700 }}>
-                          Takip Edilen Topluluklar ({userExtras?.subscriptions?.groups_total ?? subGroupEntries.length})
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px" }}>
+                        <span style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-2)" }}>
+                          Üye Olduğu Topluluklar ({fmt(userExtras?.subscriptions?.groups_total ?? subGroupEntries.length)})
                         </span>
-                        {subGroupEntries.length > 10 && (
-                          <button type="button" className="btn btn-sm" onClick={() => setShowAllSubGroups((v) => !v)}>
-                            {showAllSubGroups ? "İlk 10" : `Tümü (${subGroupEntries.length})`}
+                        {subGroupEntries.length > 8 && (
+                          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowAllSubGroups((v) => !v)}>
+                            {showAllSubGroups ? "Daha Az" : `Tümünü Göster (${subGroupEntries.length})`}
                           </button>
                         )}
                       </div>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                        {(showAllSubGroups ? subGroupEntries : subGroupEntries.slice(0, 10)).map((g, i) => (
-                          <a key={`${g.id}-${i}`} href={g.url} target="_blank" rel="noreferrer" className="liker-pill">
-                            <span>{g.name}</span>
+                        {(showAllSubGroups ? subGroupEntries : subGroupEntries.slice(0, 8)).map((g) => (
+                          <a
+                            key={g.id}
+                            href={g.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="chip chip-muted"
+                            style={{ textDecoration: "none" }}
+                          >
+                            {g.name}
                           </a>
                         ))}
                       </div>
                     </div>
                   )}
                 </>
+              )}
+
+              {/* SEKME 2: ÜYELER / TAKİPÇİLER */}
+              {DetaylarıTab === "followers" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, minWidth: "180px" }}
+                      placeholder={isSelectedCommunity ? "Üye adı veya kullanıcı adı ara..." : "Takipçi adı veya kullanıcı adı ara..."}
+                      value={followerSearch}
+                      onChange={(e) => {
+                        setFollowerSearch(e.target.value);
+                        setFollowerPage(1);
+                      }}
+                    />
+                    {!isSelectedCommunity && (
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "var(--text-3)", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={onlyUnfollowed}
+                          onChange={(e) => {
+                            setOnlyUnfollowed(e.target.checked);
+                            setFollowerPage(1);
+                          }}
+                        />
+                        Sadece çıkanlar
+                      </label>
+                    )}
+                  </div>
+
+                  <div style={{ fontSize: "12px", color: "var(--text-3)" }}>
+                    Önizlemede {fmt(dbFollowersTotal)} kayıt listeleniyor (tüm liste{" "}
+                    <code style={{ fontFamily: "var(--font-mono)" }}>
+                      {isSelectedCommunity ? "community_members.jsonl" : "followers.jsonl"}
+                    </code>{" "}
+                    dosyasına aktarılır).
+                  </div>
+
+                  {dbFollowers.length > 0 ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                      {dbFollowers.map((f, idx) => (
+                        <a
+                          key={f.id ?? idx}
+                          href={f.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "10px",
+                            padding: "8px 10px",
+                            borderRadius: "10px",
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border)",
+                            textDecoration: "none",
+                            color: "inherit",
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: 32,
+                              height: 32,
+                              borderRadius: "50%",
+                              overflow: "hidden",
+                              background: getGradient(Number(f.id || idx + 1)),
+                              display: "grid",
+                              placeItems: "center",
+                              fontSize: "11px",
+                              fontWeight: 700,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {f.photo ? (
+                              <img src={f.photo} alt={f.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                            ) : (
+                              getInitials(f.name || "VK")
+                            )}
+                          </div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-1)" }}>{f.name}</div>
+                            <div style={{ fontSize: "11.5px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                              @{f.screen_name || `id${f.id}`}
+                            </div>
+                          </div>
+                          <span className="chip chip-muted">{isSelectedCommunity ? "Üye" : "Takipçi"}</span>
+                        </a>
+                      ))}
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        padding: "16px",
+                        borderRadius: "10px",
+                        background: "var(--bg-elevated)",
+                        border: "1px dashed var(--border)",
+                        fontSize: "12.5px",
+                        color: "var(--text-3)",
+                      }}
+                    >
+                      Henüz senkronize edilmiş {isSelectedCommunity ? "üye" : "takipçi"} örneği yok. Sağ üstteki{" "}
+                      <strong>Yenile</strong> butonuna basarak çekebilirsiniz.
+                    </div>
+                  )}
+
+                  {dbFollowersTotalPages > 1 && (
+                    <div className="pagination">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={followerPage <= 1}
+                        onClick={() => setFollowerPage((p) => p - 1)}
+                      >
+                        Önceki
+                      </button>
+                      <span style={{ fontSize: "12px", color: "var(--text-3)", fontFamily: "var(--font-mono)" }}>
+                        Sayfa {followerPage} / {dbFollowersTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={followerPage >= dbFollowersTotalPages}
+                        onClick={() => setFollowerPage((p) => p + 1)}
+                      >
+                        Sonraki
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* SEKME 3: API ERİŞİM MATRİSİ */}
+              {DetaylarıTab === "matrix" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <div style={{ fontSize: "12.5px", color: "var(--text-3)" }}>
+                    {selectedUser.is_closed
+                      ? "Kapalı kaynaklarda anonim token ile yalnızca temel meta veriler okunabilir."
+                      : "Açık kaynaklarda anonim token üzerinden erişilen VK API uç noktaları:"}
+                  </div>
+                  {(isSelectedCommunity
+                    ? [
+                        { ep: "groups.getById", ok: true },
+                        { ep: "wall.get", ok: !selectedUser.is_closed },
+                        { ep: "groups.getMembers", ok: Boolean(userExtras?.followers?.accessible ?? !selectedUser.is_closed) },
+                        { ep: "photos.getAll", ok: Boolean(userExtras?.photos?.accessible ?? !selectedUser.is_closed) },
+                        { ep: "video.get", ok: Boolean(userExtras?.videos?.accessible ?? !selectedUser.is_closed) },
+                      ]
+                    : [
+                        { ep: "users.get", ok: true },
+                        { ep: "wall.get", ok: !selectedUser.is_closed },
+                        { ep: "users.getFollowers", ok: Boolean(userExtras?.followers?.accessible ?? !selectedUser.is_closed) },
+                        { ep: "photos.getAll", ok: Boolean(userExtras?.photos?.accessible ?? !selectedUser.is_closed) },
+                        { ep: "video.get", ok: Boolean(userExtras?.videos?.accessible ?? !selectedUser.is_closed) },
+                        { ep: "groups.get", ok: Boolean(userExtras?.subscriptions?.accessible ?? !selectedUser.is_closed) },
+                      ]
+                  ).map((row) => (
+                    <div
+                      key={row.ep}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        padding: "9px 12px",
+                        borderRadius: "9px",
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      <code style={{ fontFamily: "var(--font-mono)", fontSize: "12.5px" }}>{row.ep}</code>
+                      <span className={`chip ${row.ok ? "chip-success" : "chip-warning"}`}>
+                        {row.ok ? "Erişilebilir" : "Kısıtlı / Bekliyor"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </>

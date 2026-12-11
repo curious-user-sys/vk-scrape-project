@@ -86,6 +86,25 @@ def sync_source_profile(
         with _active_profile_syncs_lock:
             _active_profile_syncs.pop(source_id, None)
 
+@router.post("", response_model=SourceOut, status_code=status.HTTP_201_CREATED)
+def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
+    effective_export_dir = payload.export_dir or settings.default_export_dir
+    try:
+        if payload.source_type == "user":
+            source = sources_service.create_user_source_card(
+                db, input_ref=payload.input_ref, export_dir=effective_export_dir
+            )
+            enqueue_user_source_sync(source.id, export_dir=effective_export_dir)
+            return source
+
+        source = sources_service.create_community_source(
+            db, input_ref=payload.input_ref, export_dir=effective_export_dir
+        )
+        enqueue_user_source_sync(source.id, export_dir=effective_export_dir)
+        return source
+    except Exception:
+        db.rollback()
+        raise
 
 @router.post("/{source_id}/cancel-sync")
 def cancel_source_profile_sync(source_id: int):

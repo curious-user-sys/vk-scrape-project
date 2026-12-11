@@ -16,7 +16,12 @@ from app.scraper.community import resolve_community, search_communities
 from app.scraper.user import fetch_user_followers_page, resolve_user
 from app.scraper.vk_client import VkClient
 from app.services.jsonl_exporter import append_followers_jsonl, append_source_jsonl, clear_source_followers_jsonl
-
+from app.scraper.community import (
+    fetch_community_media,
+    fetch_community_members_page,
+    resolve_community,
+    search_communities,
+)
 
 _deleted_sources_lock = threading.Lock()
 _deleted_source_ids: set[int] = set()
@@ -139,8 +144,14 @@ def _sync_all_followers_unbounded(
         }
 
     # Yeni tarama başlarken bu kaynağın eski takipçi satırlarını temizle (üst üste birikmesin)
+    is_community = src_obj.source_type == "community"
+
     if export_dir:
-        clear_source_followers_jsonl(export_dir, source_id)
+        clear_source_followers_jsonl(
+            export_dir,
+            source_id,
+            filename="community_members.jsonl" if is_community else "followers.jsonl",
+        )
 
     while True:
         if is_source_deleted_signal(source_id) or (stop_event is not None and stop_event.is_set()):
@@ -161,7 +172,10 @@ def _sync_all_followers_unbounded(
             if is_source_deleted_signal(source_id) or (stop_event is not None and stop_event.is_set()):
                 return off, None, [], None
             try:
-                cnt, rows = fetch_user_followers_page(client, vk_owner_id, offset=off, count=page_size)
+                if is_community:
+                    cnt, rows = fetch_community_members_page(client, abs(vk_owner_id), offset=off, count=page_size)
+                else:
+                    cnt, rows = fetch_user_followers_page(client, vk_owner_id, offset=off, count=page_size)
                 return off, cnt, rows, None
             except VkScraperError as exc:
                 return off, None, None, str(exc)
@@ -321,14 +335,14 @@ def _update_source_profile_data(
     return current
 
 
-def run_user_source_sync(
+def run_source_sync(
     db: Session,
     source_id: int,
     *,
-    follower_page_size: int = 1000,
+    follower_page_size: int = 200,
     export_dir: str | None = None,
 ) -> Source | None:
-    """Kullanıcı profili, extras ve takipçileri arka planda çekip JSONL'e yazar."""
+    """Kişi veya topluluk profili, medya ve takipçi/üyeleri arka planda çekip JSONL'e yazar."""
     if not _source_exists(db, source_id):
         return None
     if not _try_enter_user_sync(source_id):
@@ -338,15 +352,6 @@ def run_user_source_sync(
         source = db.query(Source).filter(Source.id == source_id).first()
         if not source:
             return None
-        if source.source_type != "user":
-            source.sync_status = "ready"
-            source.sync_error = None
-            try:
-                db.commit()
-            except StaleDataError:
-                db.rollback()
-                return None
-            return source
 
         source.sync_status = "processing"
         source.sync_error = None
@@ -357,43 +362,75 @@ def run_user_source_sync(
             return None
 
         vk_client = VkClient(request_delay=0.0)
-        ref_or_id = str(source.vk_owner_id)
 
-        for event in resolve_user(vk_client, ref_or_id):
-            if is_source_deleted_signal(source_id):
+        if source.source_type == "community":
+            gid = abs(int(source.vk_owner_id))
+            fresh = resolve_community(vk_client, str(gid))
+            if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
                 db.rollback()
                 return None
-            if event.get("stage") == "card":
-                continue
-            if not _source_exists(db, source_id):
-                db.rollback()
-                return None
-            updated = _update_source_profile_data(db, source_id, payload=event.get("data") or {})
+
+            extras = fetch_community_media(vk_client, gid)
+            p_data = dict(fresh.get("profile_data") or {})
+            p_data["extras"] = extras
+            fresh["profile_data"] = p_data
+
+            updated = _update_source_profile_data(db, source_id, payload=fresh)
             if not updated:
                 return None
 
-        if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
-            db.rollback()
-            return None
+            followers_summary = _sync_all_followers_unbounded(
+                db,
+                source_id,
+                int(updated.vk_owner_id),
+                vk_client,
+                page_size=follower_page_size,
+                parallel_pages=settings.follower_parallel_pages,
+                export_dir=export_dir,
+            )
+            if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
+                db.rollback()
+                return None
 
-        current = db.query(Source).filter(Source.id == source_id).first()
-        if not current:
-            return None
+            _update_source_profile_data(db, source_id, followers_summary=followers_summary)
+        else:
+            ref_or_id = str(source.vk_owner_id)
+            for event in resolve_user(vk_client, ref_or_id):
+                if is_source_deleted_signal(source_id):
+                    db.rollback()
+                    return None
+                if event.get("stage") == "card":
+                    continue
+                if not _source_exists(db, source_id):
+                    db.rollback()
+                    return None
+                updated = _update_source_profile_data(db, source_id, payload=event.get("data") or {})
+                if not updated:
+                    return None
 
-        followers_summary = _sync_all_followers_unbounded(
-            db,
-            source_id,
-            int(current.vk_owner_id),
-            vk_client,
-            page_size=follower_page_size,
-            parallel_pages=settings.follower_parallel_pages,
-            export_dir=export_dir,
-        )
-        if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
-            db.rollback()
-            return None
+            if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
+                db.rollback()
+                return None
 
-        _update_source_profile_data(db, source_id, followers_summary=followers_summary)
+            current = db.query(Source).filter(Source.id == source_id).first()
+            if not current:
+                return None
+
+            followers_summary = _sync_all_followers_unbounded(
+                db,
+                source_id,
+                int(current.vk_owner_id),
+                vk_client,
+                page_size=follower_page_size,
+                parallel_pages=settings.follower_parallel_pages,
+                export_dir=export_dir,
+            )
+            if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
+                db.rollback()
+                return None
+
+            _update_source_profile_data(db, source_id, followers_summary=followers_summary)
+
         if not _source_exists(db, source_id):
             db.rollback()
             return None
@@ -429,6 +466,10 @@ def run_user_source_sync(
         raise
     finally:
         _leave_user_sync(source_id)
+
+
+# Geriye dönük uyumluluk takma adı
+run_user_source_sync = run_source_sync
 
 
 def list_sources(db: Session) -> list[Source]:
@@ -568,12 +609,10 @@ def sync_user_profile(
     stop_event: threading.Event | None = None,
     export_dir: str | None = None,
 ) -> Source:
-    """Kullanıcı profilini, ekstra alanlarını ve tüm takipçilerini çekip JSONL'e yazar."""
+    """Kişi veya topluluk profilini, medyasını ve tüm takipçi/üyelerini çekip JSONL'e yazar."""
     source = db.query(Source).filter(Source.id == source_id).first()
     if not source:
         raise LookupError("Kaynak bulunamadı.")
-    if source.source_type != "user":
-        raise ValueError("Profil ve takipçi senkronizasyonu yalnızca kullanıcı kaynakları içindir.")
 
     if not _try_enter_user_sync(source_id):
         return source
@@ -583,9 +622,16 @@ def sync_user_profile(
         active_event = stop_event or threading.Event()
         source_owner_id = source.vk_owner_id
 
-        fresh = {}
-        for event in resolve_user(client, str(source_owner_id)):
-            fresh = event["data"]
+        if source.source_type == "community":
+            gid = abs(int(source_owner_id))
+            fresh = resolve_community(client, str(gid))
+            p_data = dict(fresh.get("profile_data") or {})
+            p_data["extras"] = fetch_community_media(client, gid)
+            fresh["profile_data"] = p_data
+        else:
+            fresh = {}
+            for event in resolve_user(client, str(source_owner_id)):
+                fresh = event["data"]
 
         if not _source_exists(db, source_id):
             db.rollback()
@@ -622,6 +668,7 @@ def sync_user_profile(
     finally:
         _leave_user_sync(source_id)
 
+        
 def search_vk_communities(query: str, limit: int = 8) -> list[dict]:
     """VK üzerinden canlı topluluk araması yapar."""
     client = VkClient(request_delay=0.0, max_retries=1)

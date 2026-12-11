@@ -74,6 +74,24 @@ async function callVkDirect<T>(
   return json.response as T;
 }
 
+export type ExportCollectionKey = "users" | "communities" | "posts";
+
+export async function fetchExportPreview(
+  limit = 3,
+  sourceId?: number | null
+): Promise<{ users: string[]; communities: string[]; posts: string[] }> {
+  const base = (import.meta.env.VITE_API_URL as string | undefined) || "http://127.0.0.1:8000/api";
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (sourceId != null) {
+    params.set("source_id", String(sourceId));
+  }
+  const res = await fetch(`${base}/export/preview?${params.toString()}`);
+  if (!res.ok) {
+    throw new Error("JSONL önizleme verisi alınamadı.");
+  }
+  return res.json();
+}
+
 export const api = {
   stopScrape: (params?: { runId?: number | null; sourceType?: SourceType }) => {
     const qs = new URLSearchParams();
@@ -452,4 +470,6 @@ export const api = {
       `/api/posts/${postId}/comments?${qs.toString()}`
     );
   },
+
+  
 };

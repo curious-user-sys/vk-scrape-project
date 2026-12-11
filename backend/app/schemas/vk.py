@@ -25,6 +25,8 @@ class SourceOut(BaseModel):
     url: str
     is_active: bool
     is_closed: bool
+    sync_status: str = "ready"
+    sync_error: str | None = None
     profile_data: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime

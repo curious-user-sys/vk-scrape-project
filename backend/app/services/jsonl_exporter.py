@@ -14,6 +14,9 @@ from sqlalchemy import func, inspect as sa_inspect
 from sqlalchemy.orm import Session
 
 from app.models.vk import Post, ScrapeRun, Source
+from app.core.config import settings
+
+
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
@@ -28,13 +31,15 @@ _EXPORT_PROGRESS: dict[str, Any] = {
 def clear_source_followers_jsonl(
     export_dir: str | os.PathLike[str] | None,
     source_id: int,
+    *,
+    filename: str = "followers.jsonl",
 ) -> None:
-    """Yeni takipçi taraması başlamadan önce ilgili kaynağın eski takipçi satırlarını temizler."""
+    """Yeni takipçi/üye taraması başlamadan önce ilgili kaynağın eski satırlarını temizler."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return
 
-    out_file = base_dir / "followers.jsonl"
+    out_file = base_dir / filename
     if not out_file.exists():
         return
 
@@ -246,25 +251,27 @@ def append_posts_jsonl(
     _append_rows(out_file, rows)
     return out_file
 
-
 def append_followers_jsonl(
     export_dir: str | os.PathLike[str] | None,
     source: Source,
     followers: Iterable[dict[str, Any]],
 ) -> Path | None:
-    """Çekilen takipçileri veritabanına yazmadan doğrudan followers.jsonl dosyasına ekler."""
+    """Kişi takipçilerini followers.jsonl, topluluk üyelerini community_members.jsonl dosyasına yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
 
-    out_file = base_dir / "followers.jsonl"
+    is_community = source.source_type == "community"
+    out_file = base_dir / ("community_members.jsonl" if is_community else "followers.jsonl")
     target_meta = {
-        "user": source.title,
-        "user_url": source.url,
+        "target_source_id": source.id,
+        "target_type": source.source_type,
+        "target_title": source.title,
+        "target_url": source.url,
     }
     rows = [
         {
-            "record_type": "follower",
+            "record_type": "community_member" if is_community else "follower",
             **target_meta,
             **_model_to_full_dict(f),
         }
@@ -273,6 +280,62 @@ def append_followers_jsonl(
     _append_rows(out_file, rows)
     return out_file
 
+def _copy_jsonl_collection_from_sources(
+    *,
+    source_base_dir: Path,
+    target_base_dir: Path,
+    filenames: list[str],
+    record_type: str,
+    allowed_source_ids: set[int] | None,
+    allowed_vk_owner_ids: set[int] | None,
+) -> int:
+    """Diskteki mevcut JSONL dosyalarından (comments/followers/members) seçili kaynaklara uyan satırları hedefe yazar."""
+    out_file = target_base_dir / ("comments.jsonl" if record_type == "comment" else "followers.jsonl")
+    out_file.unlink(missing_ok=True)
+
+    written = 0
+    for fname in filenames:
+        src_file = source_base_dir / fname
+        if not src_file.exists():
+            continue
+        batch: list[dict[str, Any]] = []
+        with src_file.open("r", encoding="utf-8") as f:
+            for line in f:
+                if is_export_cancelled():
+                    return written
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                if allowed_source_ids is not None or allowed_vk_owner_ids is not None:
+                    sid = obj.get("source_id") if obj.get("source_id") is not None else obj.get("target_source_id")
+                    oid = (
+                        obj.get("source_vk_owner_id")
+                        if obj.get("source_vk_owner_id") is not None
+                        else obj.get("vk_owner_id")
+                    )
+                    sid_ok = sid is not None and int(sid) in (allowed_source_ids or set())
+                    oid_ok = oid is not None and int(oid) in (allowed_vk_owner_ids or set())
+                    if not (sid_ok or oid_ok):
+                        continue
+
+                row = {k: v for k, v in obj.items() if k != "exported_at"}
+                row["record_type"] = record_type
+                batch.append(row)
+                if len(batch) >= 2000:
+                    written += _append_rows(out_file, batch)
+                    batch.clear()
+
+        if batch and not is_export_cancelled():
+            written += _append_rows(out_file, batch)
+
+    return written
 
 def append_comments_jsonl(
     export_dir: str | os.PathLike[str] | None,
@@ -441,6 +504,60 @@ def export_all_db_to_jsonl(
                 written=counts["posts"],
                 status="cancelled" if cancelled else "completed",
             )
+
+        default_src_dir = resolve_export_dir(settings.default_export_dir)
+        allowed_sids = set(filtered_source_ids) if has_filter else None
+        allowed_oids = (
+            {int(s.vk_owner_id) for s in all_sources if s.vk_owner_id is not None}
+            if has_filter
+            else None
+        )
+        # 4) Yorumlar (comments.jsonl)
+        if "comments" in selected and not is_export_cancelled():
+            _update_export_metric("comments", status="running")
+            out_file = base_dir / "comments.jsonl"
+            out_file.unlink(missing_ok=True)
+            if default_src_dir and default_src_dir != base_dir:
+                counts["comments"] = _copy_jsonl_collection_from_sources(
+                    source_base_dir=default_src_dir,
+                    target_base_dir=base_dir,
+                    filenames=["comments.jsonl"],
+                    record_type="comment",
+                    allowed_source_ids=allowed_sids,
+                    allowed_vk_owner_ids=allowed_oids,
+                )
+            elif out_file.exists():
+                with out_file.open("r", encoding="utf-8") as f:
+                    counts["comments"] = sum(1 for l in f if l.strip())
+            _update_export_metric(
+                "comments",
+                written=counts["comments"],
+                status="cancelled" if cancelled or is_export_cancelled() else "completed",
+            )
+
+        # 5) Takipçiler / Üyeler (followers.jsonl)
+        if "followers" in selected and not is_export_cancelled():
+            _update_export_metric("followers", status="running")
+            out_file = base_dir / "followers.jsonl"
+            out_file.unlink(missing_ok=True)
+            if default_src_dir and default_src_dir != base_dir:
+                counts["followers"] = _copy_jsonl_collection_from_sources(
+                    source_base_dir=default_src_dir,
+                    target_base_dir=base_dir,
+                    filenames=["followers.jsonl", "community_members.jsonl"],
+                    record_type="follower",
+                    allowed_source_ids=allowed_sids,
+                    allowed_vk_owner_ids=allowed_oids,
+                )
+            elif out_file.exists():
+                with out_file.open("r", encoding="utf-8") as f:
+                    counts["followers"] = sum(1 for l in f if l.strip())
+            _update_export_metric(
+                "followers",
+                written=counts["followers"],
+                status="cancelled" if cancelled or is_export_cancelled() else "completed",
+            )
+    
     finally:
         _finish_export_progress(cancelled=cancelled or is_export_cancelled())
 
