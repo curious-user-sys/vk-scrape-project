@@ -1,4 +1,3 @@
-
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -32,8 +31,8 @@ def db():
 
 @pytest.fixture()
 def client(db, monkeypatch):
-    # Uygulama açılışındaki temizlik gerçek PostgreSQL'e gitmesin
     monkeypatch.setattr("app.main.cleanup_stale_runs", lambda *a, **k: 0)
+    monkeypatch.setattr("app.services.collector.cleanup_stale_runs", lambda *a, **k: 0)
 
     def _override_get_db():
         yield db

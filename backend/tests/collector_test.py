@@ -72,7 +72,12 @@ def test_followers_written_directly_to_jsonl_without_db(db, tmp_path):
             return {
                 "count": 3,
                 "items": [
-                    {"id": offset + 1, "first_name": "Ali", "last_name": f"K{offset + 1}", "screen_name": f"ali{offset + 1}"}
+                    {
+                        "id": offset + 1,
+                        "first_name": "Ali",
+                        "last_name": f"K{offset + 1}",
+                        "screen_name": f"ali{offset + 1}",
+                    }
                 ],
             }
 
@@ -162,8 +167,12 @@ def test_run_collection_writes_posts_and_comments_jsonl_immediately(db, tmp_path
     assert "Hatalı Kaynak" in run.error_summary
     assert db.query(Post).filter_by(source_id=s1.id).count() == 1
 
-    posts_lines = [json.loads(l) for l in (tmp_path / "posts.jsonl").read_text(encoding="utf-8").splitlines()]
-    comments_lines = [json.loads(l) for l in (tmp_path / "comments.jsonl").read_text(encoding="utf-8").splitlines()]
+    posts_lines = [
+        json.loads(line) for line in (tmp_path / "posts.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    comments_lines = [
+        json.loads(line) for line in (tmp_path / "comments.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     assert len(posts_lines) == 1
     assert posts_lines[0]["vk_post_id"] == 1
     assert len(comments_lines) == 2
@@ -172,7 +181,9 @@ def test_run_collection_writes_posts_and_comments_jsonl_immediately(db, tmp_path
 
 def test_run_stopped_while_queued_never_starts(db):
     _make_source(db)
-    run = ScrapeRun(status="queued", source_type="all", stop_requested=True, added_count=0, updated_count=0)
+    run = ScrapeRun(
+        status="queued", source_type="all", stop_requested=True, added_count=0, updated_count=0
+    )
     db.add(run)
     db.commit()
     result = run_collection(db, run_id=run.id, client=_FakeClient())

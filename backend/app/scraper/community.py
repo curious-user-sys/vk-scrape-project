@@ -365,19 +365,20 @@ def fetch_community_media(client, group_id: int) -> dict:
 
 
 def fetch_community_members_page(
-    client, group_id: int, offset: int = 0, count: int = 1000
+    client, group_id: int, offset: int = 0, count: int = 5
 ) -> tuple[int | None, list[dict]]:
-    """groups.getMembers çağrısını verilen offset ve count ile yapar."""
+    """Anonim token kısıtı nedeniyle offset göndermeden ve en fazla 5 üye ile ilk sayfayı çeker."""
     site = settings.vk_api_origin
-    resp = client.call(
-        "groups.getMembers",
-        {
-            "group_id": abs(int(group_id)),
-            "offset": offset,
-            "count": count,
-            "fields": "photo_200,screen_name",
-        },
-    )
+    safe_count = max(1, min(int(count), 5))
+    params: dict = {
+        "group_id": abs(int(group_id)),
+        "count": safe_count,
+        "fields": "photo_200,screen_name",
+    }
+    if offset:
+        params["offset"] = int(offset)
+
+    resp = client.call("groups.getMembers", params)
     total = resp.get("count") if isinstance(resp, dict) else None
     raw_items = (resp.get("items") or []) if isinstance(resp, dict) else []
     parsed: list[dict] = []
@@ -412,7 +413,6 @@ def fetch_community_members_page(
             )
 
     return total, parsed
-
 
 def search_communities(client, query: str, count: int = 8) -> list[dict]:
     """catalog.getSearchGroups ile anonim token üzerinden topluluk arar."""

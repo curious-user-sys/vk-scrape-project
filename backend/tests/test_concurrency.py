@@ -37,7 +37,9 @@ def test_pool_skips_cooldown_and_replaces_invalidated():
 
 def test_pool_expired_tokens_are_dropped():
     now = {"t": 0.0}
-    pool = AnonTokenPool(lambda: ("X", 10.0), pool_size=1, min_mint_interval=0, clock=lambda: now["t"])
+    pool = AnonTokenPool(
+        lambda: ("X", 10.0), pool_size=1, min_mint_interval=0, clock=lambda: now["t"]
+    )
     pool.acquire()
     now["t"] = 11.0
     assert pool.size() == 0

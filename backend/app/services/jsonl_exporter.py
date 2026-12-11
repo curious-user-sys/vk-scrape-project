@@ -209,7 +209,7 @@ def append_source_jsonl(
     export_dir: str | os.PathLike[str] | None,
     source: Source,
 ) -> Path | None:
-    """Topluluk veya Kişi kaynağının veritabanındaki tüm alanlarını JSONL'ye yazar."""
+    """Topluluk veya Kişi kaynağını JSONL'de tekilleştirerek (aynı id/vk_owner_id varsa güncelleyerek) yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
@@ -217,12 +217,44 @@ def append_source_jsonl(
     data = _model_to_full_dict(source)
     is_user = source.source_type == "user"
     out_file = base_dir / ("users.jsonl" if is_user else "communities.jsonl")
+    exported_at = datetime.now(timezone.utc).isoformat()
 
-    row = {
+    new_row = {
+        "exported_at": exported_at,
         "record_type": "user" if is_user else "community",
         **data,
     }
-    _append_rows(out_file, [row])
+    new_line = json.dumps(new_row, ensure_ascii=False, default=_json_default) + "\n"
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    lock = _get_lock(out_file)
+    with lock:
+        kept_lines: list[str] = []
+        if out_file.exists():
+            with out_file.open("r", encoding="utf-8") as src_f:
+                for line in src_f:
+                    raw_line = line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                        same_id = obj.get("id") is not None and int(obj["id"]) == int(source.id)
+                        same_owner = (
+                            obj.get("vk_owner_id") is not None
+                            and int(obj["vk_owner_id"]) == int(source.vk_owner_id)
+                        )
+                        if same_id or same_owner:
+                            continue
+                    except Exception:
+                        pass
+                    kept_lines.append(raw_line + "\n")
+
+        kept_lines.append(new_line)
+        tmp_file = out_file.with_suffix(".jsonl.tmp")
+        with tmp_file.open("w", encoding="utf-8") as dst_f:
+            dst_f.writelines(kept_lines)
+        tmp_file.replace(out_file)
+
     return out_file
 
 

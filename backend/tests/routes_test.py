@@ -55,7 +55,11 @@ def test_list_posts_filtering_and_sorting(client, db):
 
     r2 = client.get(
         "/api/posts",
-        params={"date_from": "2026-11-02T00:00:00Z", "date_to": "2026-11-11T00:00:00Z", "sort": "asc"},
+        params={
+            "date_from": "2026-11-02T00:00:00Z",
+            "date_to": "2026-11-11T00:00:00Z",
+            "sort": "asc",
+        },
     )
     assert [i["vk_post_id"] for i in r2.json()["items"]] == [2, 3]
 
@@ -72,8 +76,18 @@ def test_list_followers_from_profile_sample(client, db):
             "extras": {
                 "followers": {
                     "sample": [
-                        {"id": 10, "name": "Ahmet Yılmaz", "screen_name": "ahmet", "url": "https://vk.ru/ahmet"},
-                        {"id": 11, "name": "Mehmet Kaya", "screen_name": "mehmet", "url": "https://vk.ru/mehmet"},
+                        {
+                            "id": 10,
+                            "name": "Ahmet Yılmaz",
+                            "screen_name": "ahmet",
+                            "url": "https://vk.ru/ahmet",
+                        },
+                        {
+                            "id": 11,
+                            "name": "Mehmet Kaya",
+                            "screen_name": "mehmet",
+                            "url": "https://vk.ru/mehmet",
+                        },
                     ]
                 }
             }
@@ -95,16 +109,32 @@ def test_create_source_error_mapping(client, db, tmp_path, monkeypatch):
             raise VkNotFoundError("Bulunamadı")
         if raw == "vk_down":
             raise VkScraperError("VK erişim hatası")
-        return {"vk_owner_id": -777, "screen_name": "gazeta", "title": "Gazeta", "url": "https://vk.com/gazeta"}
+        return {
+            "vk_owner_id": -777,
+            "screen_name": "gazeta",
+            "title": "Gazeta",
+            "url": "https://vk.com/gazeta",
+        }
 
     monkeypatch.setattr("app.services.sources.resolve_community", fake_resolve)
     monkeypatch.setattr("app.services.sources.VkClient", lambda *a, **k: object())
+    monkeypatch.setattr("app.api.routers.sources.enqueue_user_source_sync", lambda *a, **k: "fake-tid")
 
     assert client.post("/api/sources", json={"input_ref": "bad://url"}).status_code == 400
     assert client.post("/api/sources", json={"input_ref": "yok_boyle_grup"}).status_code == 404
     assert client.post("/api/sources", json={"input_ref": "vk_down"}).status_code == 502
-    assert client.post("/api/sources", json={"input_ref": "gazeta", "export_dir": str(tmp_path)}).status_code == 201
-    assert client.post("/api/sources", json={"input_ref": "gazeta", "export_dir": str(tmp_path)}).status_code == 409
+    assert (
+        client.post(
+            "/api/sources", json={"input_ref": "gazeta", "export_dir": str(tmp_path)}
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/sources", json={"input_ref": "gazeta", "export_dir": str(tmp_path)}
+        ).status_code
+        == 409
+    )
     assert (tmp_path / "communities.jsonl").exists()
 
 
@@ -127,7 +157,14 @@ def test_post_detail_not_found_404(client):
 
 
 def test_comments_endpoint_pagination_and_jsonl(client, db, tmp_path, monkeypatch):
-    src = Source(input_ref="c", vk_owner_id=-555, title="G", url="u", source_type="community", is_active=True)
+    src = Source(
+        input_ref="c",
+        vk_owner_id=-555,
+        title="G",
+        url="u",
+        source_type="community",
+        is_active=True,
+    )
     db.add(src)
     db.commit()
     post = Post(
@@ -174,7 +211,14 @@ def test_comments_endpoint_pagination_and_jsonl(client, db, tmp_path, monkeypatc
 
 
 def test_export_jsonl_allows_arbitrary_directory(client, db, tmp_path):
-    src = Source(input_ref="c2", vk_owner_id=-556, title="G2", url="u2", source_type="community", is_active=True)
+    src = Source(
+        input_ref="c2",
+        vk_owner_id=-556,
+        title="G2",
+        url="u2",
+        source_type="community",
+        is_active=True,
+    )
     db.add(src)
     db.commit()
     db.add(

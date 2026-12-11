@@ -20,25 +20,6 @@ _active_profile_syncs_lock = threading.Lock()
 def list_sources(db: Session = Depends(get_db)):
     return sources_service.list_sources(db)
 
-
-@router.post("", response_model=SourceOut, status_code=status.HTTP_201_CREATED)
-def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
-    effective_export_dir = payload.export_dir or settings.default_export_dir
-    try:
-        if payload.source_type == "user":
-            source = sources_service.create_user_source_card(
-                db, input_ref=payload.input_ref, export_dir=effective_export_dir
-            )
-            enqueue_user_source_sync(source.id, export_dir=effective_export_dir)
-            return source
-        return sources_service.create_community_source(
-            db, input_ref=payload.input_ref, export_dir=effective_export_dir
-        )
-    except Exception:
-        db.rollback()
-        raise
-
-
 @router.patch("/{source_id}", response_model=SourceOut)
 def update_source(source_id: int, payload: SourceUpdate, db: Session = Depends(get_db)):
     return sources_service.update_source(db, source_id, is_active=payload.is_active)
