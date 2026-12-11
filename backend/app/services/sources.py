@@ -15,7 +15,7 @@ from app.models.vk import Source
 from app.scraper.community import resolve_community, search_communities
 from app.scraper.user import fetch_user_followers_page, resolve_user
 from app.scraper.vk_client import VkClient
-from app.services.jsonl_exporter import append_followers_jsonl, append_source_jsonl, clear_source_followers_jsonl
+from app.services.jsonl_exporter import append_followers_jsonl, append_source_jsonl, clear_source_followers_jsonl, make_run_export_dir
 from app.scraper.community import (
     fetch_community_media,
     fetch_community_members_page,
@@ -340,8 +340,9 @@ def run_source_sync(
     source_id: int,
     *,
     follower_page_size: int = 200,
-    export_dir: str | None = None,
+    run_export_dir: str | None = None,
 ) -> Source | None:
+    run_export_dir = str(make_run_export_dir(run_export_dir or settings.default_export_dir, prefix=f"sync_{source_id}"))
     """Kişi veya topluluk profili, medya ve takipçi/üyeleri arka planda çekip JSONL'e yazar."""
     if not _source_exists(db, source_id):
         return None
@@ -386,7 +387,7 @@ def run_source_sync(
                 vk_client,
                 page_size=follower_page_size,
                 parallel_pages=settings.follower_parallel_pages,
-                export_dir=export_dir,
+                export_dir=run_export_dir,
             )
             if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
                 db.rollback()
@@ -423,7 +424,7 @@ def run_source_sync(
                 vk_client,
                 page_size=follower_page_size,
                 parallel_pages=settings.follower_parallel_pages,
-                export_dir=export_dir,
+                export_dir=run_export_dir,
             )
             if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
                 db.rollback()
@@ -442,8 +443,8 @@ def run_source_sync(
         final_src.sync_error = None
         db.commit()
         db.refresh(final_src)
-        if export_dir and _source_exists(db, source_id):
-            append_source_jsonl(export_dir, final_src)
+        if run_export_dir and _source_exists(db, source_id):
+            append_source_jsonl(run_export_dir, final_src)
         return final_src
 
     except StaleDataError:
@@ -607,7 +608,7 @@ def sync_user_profile(
     vk_client: VkClient | None = None,
     page_size: int = 1000,
     stop_event: threading.Event | None = None,
-    export_dir: str | None = None,
+    run_export_dir: str | None = None,
 ) -> Source:
     """Kişi veya topluluk profilini, medyasını ve tüm takipçi/üyelerini çekip JSONL'e yazar."""
     source = db.query(Source).filter(Source.id == source_id).first()
@@ -651,7 +652,7 @@ def sync_user_profile(
                 page_size=page_size,
                 parallel_pages=settings.follower_parallel_pages,
                 stop_event=stop_event,
-                export_dir=export_dir,
+                export_dir=run_export_dir,
             )
             _update_source_profile_data(
                 db,
@@ -662,8 +663,8 @@ def sync_user_profile(
             if updated is None:
                 raise LookupError("Kaynak işlem sırasında silindi.")
 
-        if export_dir:
-            append_source_jsonl(export_dir, updated)
+        if run_export_dir:
+            append_source_jsonl(run_export_dir, updated)
         return updated
     finally:
         _leave_user_sync(source_id)

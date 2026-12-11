@@ -210,7 +210,13 @@ def test_comments_endpoint_pagination_and_jsonl(client, db, tmp_path, monkeypatc
     assert (tmp_path / "comments.jsonl").exists()
 
 
-def test_export_jsonl_allows_arbitrary_directory(client, db, tmp_path):
+def test_export_jsonl_allows_arbitrary_directory(client, db, tmp_path, monkeypatch):
+    from app.core.config import settings
+
+    empty_default = tmp_path / "bos_varsayilan"
+    empty_default.mkdir()
+    monkeypatch.setattr(settings, "default_export_dir", str(empty_default))
+
     src = Source(
         input_ref="c2",
         vk_owner_id=-556,

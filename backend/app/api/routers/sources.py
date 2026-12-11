@@ -61,7 +61,7 @@ def sync_source_profile(
     effective_export_dir = export_dir or settings.default_export_dir
     try:
         return sources_service.sync_user_profile(
-            db, source_id, export_dir=effective_export_dir, stop_event=ev
+            db, source_id, run_export_dir=effective_export_dir, stop_event=ev
         )
     finally:
         with _active_profile_syncs_lock:

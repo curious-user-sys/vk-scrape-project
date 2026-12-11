@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.models.vk import Post, ScrapeRun, Source
 from app.core.config import settings
-
+from uuid import uuid4
 
 
 _FILE_LOCKS_GUARD = threading.Lock()
@@ -27,6 +27,23 @@ _EXPORT_PROGRESS: dict[str, Any] = {
     "active": False,
     "metrics": {},
 }
+
+
+def make_run_export_dir(
+    export_dir: str | os.PathLike[str] | None,
+    prefix: str = "run",
+) -> Path:
+    """Her çalıştırma için '<tarihsaat>_<uuid>' adında benzersiz bir klasör oluşturur."""
+    base = (
+        Path(str(export_dir).strip()).expanduser()
+        if export_dir and str(export_dir).strip()
+        else Path(settings.default_export_dir).expanduser()
+    )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    folder_name = f"{prefix}_{stamp}_{uuid4().hex[:8]}"
+    target = (base / folder_name).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 def clear_source_followers_jsonl(
     export_dir: str | os.PathLike[str] | None,
@@ -410,11 +427,11 @@ def append_comments_jsonl(
 
 
 def append_scrape_run_jsonl(
-    export_dir: str | os.PathLike[str] | None,
+    run_export_dir: str | os.PathLike[str] | None,
     run: ScrapeRun,
 ) -> Path | None:
     """ScrapeRun kaydını scrape_runs.jsonl dosyasına yazar."""
-    base_dir = resolve_export_dir(export_dir)
+    base_dir = resolve_export_dir(run_export_dir)
     if base_dir is None:
         return None
 

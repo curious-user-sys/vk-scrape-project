@@ -1,0 +1,1 @@
+{"exported_at": "2026-12-11T12:04:35.755755+00:00", "record_type": "scrape_run", "id": 1, "started_at": "2026-12-11T12:04:35.735503+00:00", "finished_at": "2026-12-11T12:04:35.754449+00:00", "status": "partial", "added_count": 1, "updated_count": 0, "error_summary": "Hatalı Kaynak: VK 429 rate limit", "source_type": "all", "stop_requested": false, "task_id": null}

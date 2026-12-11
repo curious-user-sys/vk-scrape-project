@@ -159,7 +159,7 @@ def _run_collection_job(
 
 def _sync_user_source_job(source_id: int, export_dir: str | None) -> None:
     with session_scope() as db:
-        sources_service.run_user_source_sync(db, source_id, export_dir=export_dir)
+        sources_service.run_user_source_sync(db, source_id, run_export_dir=export_dir)
 
 
 def enqueue_collection(

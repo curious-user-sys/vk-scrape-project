@@ -20,6 +20,7 @@ from app.services.jsonl_exporter import (
     append_posts_jsonl,
     append_scrape_run_jsonl,
     append_source_jsonl,
+    make_run_export_dir,
 )
 from app.services.posts import collect_posts_comments_to_jsonl
 from app.services.progress import ProgressTracker
@@ -205,7 +206,7 @@ def _collect_single_source(
     post_limit: int | None,
     date_from: datetime | None,
     date_to: datetime | None,
-    export_dir: str | None,
+    run_export_dir: str | None,
     client: VkClient,
 ) -> SourceResult:
     """Tek kaynağı tarar. Thread içinde çalışır -> KENDİ session'ını açar."""
@@ -222,8 +223,8 @@ def _collect_single_source(
 
             owner_id = src.vk_owner_id
             progress.update(source_id, status="running")
-            if export_dir:
-                append_source_jsonl(export_dir, src)
+            if run_export_dir:
+                append_source_jsonl(run_export_dir, src)
 
             stop_check = lambda rid=run_id, sid=source_id: (
                 is_source_deleted_signal(sid) or is_run_stop_requested(db, rid)
@@ -247,16 +248,16 @@ def _collect_single_source(
                 result.added += added
                 result.updated += updated
 
-                if export_dir:
+                if run_export_dir:
                     ids = [p["vk_post_id"] for p in batch]
                     saved = db.query(Post).filter(Post.source_id == source_id, Post.vk_post_id.in_(ids)).all()
-                    append_posts_jsonl(export_dir, saved, source=src)
+                    append_posts_jsonl(run_export_dir, saved, source=src)
                     # Yorumları DB'ye yazmadan çoklu işçiyle o anda çekip doğrudan comments.jsonl'e yaz
                     collect_posts_comments_to_jsonl(
                         client,
                         src,
                         batch,
-                        export_dir,
+                        run_export_dir,
                         should_stop=stop_check,
                     )
 
@@ -307,6 +308,7 @@ def run_collection(
 
     run.status = "running"
     run.started_at = run.started_at or utcnow()
+    run_export_dir = str(make_run_export_dir(export_dir or settings.default_export_dir, prefix=f"run_{run.id}"))
     db.commit()
 
     post_limit = effective_post_limit(limit, date_from, date_to)
@@ -349,7 +351,7 @@ def run_collection(
                     post_limit,
                     date_from,
                     date_to,
-                    export_dir,
+                    run_export_dir,
                     vk_client,
                 ): sid
                 for sid in sources

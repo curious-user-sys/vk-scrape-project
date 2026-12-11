@@ -167,11 +167,15 @@ def test_run_collection_writes_posts_and_comments_jsonl_immediately(db, tmp_path
     assert "Hatalı Kaynak" in run.error_summary
     assert db.query(Post).filter_by(source_id=s1.id).count() == 1
 
+    run_dirs = sorted(tmp_path.glob("run_*"))
+    assert run_dirs, "Çalışma alt klasörü oluşturulmadı."
+    run_dir = run_dirs[0]
+
     posts_lines = [
-        json.loads(line) for line in (tmp_path / "posts.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(line) for line in (run_dir / "posts.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     comments_lines = [
-        json.loads(line) for line in (tmp_path / "comments.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(line) for line in (run_dir / "comments.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert len(posts_lines) == 1
     assert posts_lines[0]["vk_post_id"] == 1
