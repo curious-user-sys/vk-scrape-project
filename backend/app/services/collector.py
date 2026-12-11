@@ -26,6 +26,7 @@ from app.services.posts import collect_posts_comments_to_jsonl
 from app.services.progress import ProgressTracker
 from app.services.sources import is_source_deleted_signal
 from app.services.upserts import upsert_posts
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -226,9 +227,18 @@ def _collect_single_source(
             if run_export_dir:
                 append_source_jsonl(run_export_dir, src)
 
-            stop_check = lambda rid=run_id, sid=source_id: (
-                is_source_deleted_signal(sid) or is_run_stop_requested(db, rid)
-            )
+            last_stop_ts = 0.0
+            cached_stop = False
+
+            def stop_check(rid: int = run_id, sid: int = source_id) -> bool:
+                nonlocal last_stop_ts, cached_stop
+                if is_source_deleted_signal(sid):
+                    return True
+                now = time.monotonic()
+                if now - last_stop_ts >= 0.4:
+                    last_stop_ts = now
+                    cached_stop = is_run_stop_requested(db, rid)
+                return cached_stop
 
             for batch in fetch_post_batches(
                 client,
@@ -238,6 +248,7 @@ def _collect_single_source(
                 date_to=date_to,
                 should_stop=stop_check,
             ):
+                
                 if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
                     db.rollback()
                     result.stopped = True
@@ -253,6 +264,8 @@ def _collect_single_source(
                     saved = db.query(Post).filter(Post.source_id == source_id, Post.vk_post_id.in_(ids)).all()
                     append_posts_jsonl(run_export_dir, saved, source=src)
                     # Yorumları DB'ye yazmadan çoklu işçiyle o anda çekip doğrudan comments.jsonl'e yaz
+                    # t_c = time.monotonic()
+                    # logger.info("run=%s src=%s (%s) batch=%s yorumlar başlıyor", run_id, source_id, src.title, len(batch))
                     collect_posts_comments_to_jsonl(
                         client,
                         src,
@@ -260,20 +273,21 @@ def _collect_single_source(
                         run_export_dir,
                         should_stop=stop_check,
                     )
-
+                    #logger.info("run=%s src=%s (%s) yorumlar bitti (%.2fs)", run_id, source_id, src.title, time.monotonic() - t_c)
                 fetched += len(batch)
+                computed_pct = (
+                    min(99, fetched * 100 // post_limit)
+                    if post_limit
+                    else min(90, 15 + fetched * 5)
+                )
                 progress.update(
                     source_id,
                     status="running",
                     fetched=fetched,
                     added=result.added,
                     updated=result.updated,
-                    percent=min(100, fetched * 100 // post_limit) if post_limit else 50,
+                    percent=computed_pct,
                 )
-
-            if is_run_stop_requested(db, run_id) or is_source_deleted_signal(source_id):
-                result.stopped = True
-                progress.update(source_id, status="stopped")
             else:
                 progress.update(source_id, status="completed", percent=100)
         except Exception as exc:
@@ -383,7 +397,7 @@ def run_collection(
     db.commit()
     db.refresh(run)
 
-    if export_dir:
-        append_scrape_run_jsonl(export_dir, run)
+    if run_export_dir:
+        append_scrape_run_jsonl(run_export_dir, run)
     progress.clear_run(run.id)
     return run

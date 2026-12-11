@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     # --- Toplama varsayılanları ---
     default_post_limit: int = 20000
     max_scan_items: int = 50000         # tarih modunda taranacak en fazla gönderi
-    request_delay_seconds: float = 0.5
+    request_delay_seconds: float = 0.05
     max_retries: int = 3
 
     # --- Eşzamanlılık (tek yerden yönetilir) ---

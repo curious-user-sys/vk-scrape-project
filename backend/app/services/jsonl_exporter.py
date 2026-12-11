@@ -226,7 +226,7 @@ def append_source_jsonl(
     export_dir: str | os.PathLike[str] | None,
     source: Source,
 ) -> Path | None:
-    """Topluluk veya Kişi kaynağını JSONL'de tekilleştirerek (aynı id/vk_owner_id varsa güncelleyerek) yazar."""
+    """Topluluk veya Kişi kaynağını JSONL'de tekilleştirerek (vk_owner_id bazında) yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
@@ -234,44 +234,12 @@ def append_source_jsonl(
     data = _model_to_full_dict(source)
     is_user = source.source_type == "user"
     out_file = base_dir / ("users.jsonl" if is_user else "communities.jsonl")
-    exported_at = datetime.now(timezone.utc).isoformat()
 
-    new_row = {
-        "exported_at": exported_at,
+    row = {
         "record_type": "user" if is_user else "community",
         **data,
     }
-    new_line = json.dumps(new_row, ensure_ascii=False, default=_json_default) + "\n"
-
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    lock = _get_lock(out_file)
-    with lock:
-        kept_lines: list[str] = []
-        if out_file.exists():
-            with out_file.open("r", encoding="utf-8") as src_f:
-                for line in src_f:
-                    raw_line = line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line)
-                        same_id = obj.get("id") is not None and int(obj["id"]) == int(source.id)
-                        same_owner = (
-                            obj.get("vk_owner_id") is not None
-                            and int(obj["vk_owner_id"]) == int(source.vk_owner_id)
-                        )
-                        if same_id or same_owner:
-                            continue
-                    except Exception:
-                        pass
-                    kept_lines.append(raw_line + "\n")
-
-        kept_lines.append(new_line)
-        tmp_file = out_file.with_suffix(".jsonl.tmp")
-        with tmp_file.open("w", encoding="utf-8") as dst_f:
-            dst_f.writelines(kept_lines)
-        tmp_file.replace(out_file)
-
+    _upsert_jsonl_by_key(out_file, [row], key_fields=("vk_owner_id",))
     return out_file
 
 
@@ -297,7 +265,7 @@ def append_posts_jsonl(
             }
         )
 
-    _append_rows(out_file, rows)
+    _upsert_jsonl_by_key(out_file, rows, key_fields=("source_id", "vk_post_id"))
     return out_file
 
 def append_followers_jsonl(
@@ -326,7 +294,7 @@ def append_followers_jsonl(
         }
         for f in followers
     ]
-    _append_rows(out_file, rows)
+    _upsert_jsonl_by_key(out_file, rows, key_fields=("target_source_id", "vk_user_id"))
     return out_file
 
 def _copy_jsonl_collection_from_sources(
@@ -422,7 +390,7 @@ def append_comments_jsonl(
                 **_model_to_full_dict(c),
             }
         )
-    _append_rows(out_file, rows)
+    _upsert_jsonl_by_key(out_file, rows, key_fields=("vk_post_id", "vk_comment_id"))
     return out_file
 
 
@@ -500,7 +468,7 @@ def export_all_db_to_jsonl(
             out_file = base_dir / "users.jsonl"
             out_file.unlink(missing_ok=True)
             rows = [{"record_type": "user", **_model_to_full_dict(s)} for s in user_sources]
-            _append_rows(out_file, rows)
+            _upsert_jsonl_by_key(out_file, rows, key_fields=("vk_owner_id",))
             counts["users"] = len(rows)
             _update_export_metric("users", written=len(rows), status="completed")
 
@@ -510,7 +478,7 @@ def export_all_db_to_jsonl(
             out_file = base_dir / "communities.jsonl"
             out_file.unlink(missing_ok=True)
             rows = [{"record_type": "community", **_model_to_full_dict(s)} for s in comm_sources]
-            _append_rows(out_file, rows)
+            _upsert_jsonl_by_key(out_file, rows, key_fields=("vk_owner_id",))
             counts["communities"] = len(rows)
             _update_export_metric("communities", written=len(rows), status="completed")
 
@@ -539,13 +507,13 @@ def export_all_db_to_jsonl(
                         }
                     )
                     if len(buffer) >= 2000:
-                        _append_rows(out_file, buffer)
+                        _upsert_jsonl_by_key(out_file, buffer, key_fields=("source_id", "vk_post_id"))
                         counts["posts"] += len(buffer)
                         buffer.clear()
                         _update_export_metric("posts", written=counts["posts"], status="running")
 
                 if buffer and not cancelled:
-                    _append_rows(out_file, buffer)
+                    _upsert_jsonl_by_key(out_file, buffer, key_fields=("source_id", "vk_post_id"))
                     counts["posts"] += len(buffer)
 
             _update_export_metric(
@@ -678,3 +646,50 @@ def get_export_samples(
         "communities": community_lines,
         "posts": post_lines,
     }
+
+def _upsert_jsonl_by_key(
+    file_path: Path,
+    rows: Iterable[dict[str, Any]],
+    key_fields: tuple[str, ...],
+) -> int:
+    """
+    file_path içindeki kayıtları key_fields bileşimine göre tekilleştirir.
+    Aynı anahtara sahip eski satır varsa günceller, yoksa sona ekler.
+    """
+    incoming: list[dict[str, Any]] = list(rows)
+    if not incoming:
+        return 0
+
+    exported_at = datetime.now(timezone.utc).isoformat()
+    incoming_by_key: dict[tuple[Any, ...], str] = {}
+    for row in incoming:
+        payload = {"exported_at": exported_at, **row}
+        k = tuple(payload.get(f) for f in key_fields)
+        incoming_by_key[k] = json.dumps(payload, ensure_ascii=False, default=_json_default) + "\n"
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = _get_lock(file_path)
+    with lock:
+        kept_lines: list[str] = []
+        if file_path.exists():
+            with file_path.open("r", encoding="utf-8") as src_f:
+                for line in src_f:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                        k = tuple(obj.get(f) for f in key_fields)
+                        if k in incoming_by_key:
+                            continue
+                    except Exception:
+                        pass
+                    kept_lines.append(raw + "\n")
+
+        kept_lines.extend(incoming_by_key.values())
+        tmp_file = file_path.with_suffix(".jsonl.tmp")
+        with tmp_file.open("w", encoding="utf-8") as dst_f:
+            dst_f.writelines(kept_lines)
+        tmp_file.replace(file_path)
+
+    return len(incoming_by_key)
