@@ -6,6 +6,7 @@ from app.models.vk import ScrapeRun
 from app.schemas.vk import ScrapeRunOut
 from app.services import collector as collector_service
 from app.tasks.manager import enqueue_collection, task_manager
+from app.core.config import settings
 
 router = APIRouter(tags=["scrape"])
 
@@ -26,7 +27,8 @@ def trigger_scrape(
 ):
     date_from, date_to = collector_service.resolve_date_range(start_date, start_time, end_date, end_time)
     run = collector_service.create_run(db, source_type)  # aktif run varsa 409
-    run.task_id = enqueue_collection(run.id, limit, source_type, date_from, date_to, export_dir)
+    effective_export_dir = export_dir or settings.default_export_dir
+    run.task_id = enqueue_collection(run.id, limit, source_type, date_from, date_to, effective_export_dir)
     db.commit()
     return {"run_id": run.id, "task_id": run.task_id, "status": run.status}
 

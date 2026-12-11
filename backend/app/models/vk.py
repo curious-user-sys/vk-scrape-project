@@ -1,14 +1,15 @@
 # app/models/vk.py
 from datetime import datetime, timezone
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
-from sqlalchemy.dialects.postgresql import JSONB
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
 
 class ScrapeRun(Base):
     __tablename__ = "scrape_runs"
@@ -17,7 +18,7 @@ class ScrapeRun(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)  # running, completed, partial, failed
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
     added_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -25,26 +26,6 @@ class ScrapeRun(Base):
     stop_requested: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     task_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
-class UserFollower(Base):
-    __tablename__ = "user_followers"
-    __table_args__ = (
-        UniqueConstraint("source_id", "vk_user_id", name="uq_user_followers_source_vk_user"),
-        Index("ix_user_followers_source_active", "source_id", "is_following"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    source_id: Mapped[int] = mapped_column(Integer, ForeignKey("sources.id", ondelete="CASCADE"), nullable=False, index=True)
-    vk_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
-    full_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    screen_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    photo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    profile_url: Mapped[str] = mapped_column(Text, nullable=False)
-    is_following: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    unfollowed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    source: Mapped["Source"] = relationship("Source", back_populates="followers")
 
 class Source(Base):
     __tablename__ = "sources"
@@ -65,7 +46,6 @@ class Source(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     posts: Mapped[list["Post"]] = relationship("Post", back_populates="source", cascade="all, delete-orphan")
-    followers: Mapped[list["UserFollower"]] = relationship("UserFollower", back_populates="source", cascade="all, delete-orphan")
 
 
 class Post(Base):
@@ -92,30 +72,3 @@ class Post(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
     source: Mapped["Source"] = relationship("Source", back_populates="posts")
-    comments: Mapped[list["Comment"]] = relationship("Comment",back_populates="post",cascade="all, delete-orphan")
-
-class Comment(Base):
-    __tablename__ = "comments"
-    __table_args__ = (
-        UniqueConstraint("post_id", "vk_comment_id", name="uq_comments_post_vk_comment"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    post_id: Mapped[int] = mapped_column(ForeignKey("posts.id", ondelete="CASCADE"), nullable=False, index=True)
-    vk_comment_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    parent_vk_comment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
-    reply_to_vk_comment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    reply_to_vk_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    from_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    author_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    likes_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    attachments: Mapped[list | None] = mapped_column(JSONB, nullable=True)
-    thread_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
-
-    post: Mapped["Post"] = relationship("Post", back_populates="comments")
-
-

@@ -2,25 +2,60 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from sqlalchemy import desc
+from sqlalchemy import delete as sa_delete, desc
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.config import settings
-from app.db.bulk import bulk_upsert
 from app.exceptions.exceptions import DuplicateSourceError, VkScraperError
-from app.models.vk import Source, UserFollower, utcnow
+from app.models.vk import Source
 from app.scraper.community import resolve_community, search_communities
-from app.scraper.user import (
-    fetch_user_followers_page,
-    resolve_user,
-)
+from app.scraper.user import fetch_user_followers_page, resolve_user
 from app.scraper.vk_client import VkClient
-from app.services.jsonl_exporter import append_followers_jsonl, append_source_jsonl
+from app.services.jsonl_exporter import append_followers_jsonl, append_source_jsonl, clear_source_followers_jsonl
 
+
+_deleted_sources_lock = threading.Lock()
+_deleted_source_ids: set[int] = set()
+_source_stop_events: dict[int, set[threading.Event]] = {}
+
+
+def mark_source_deleted(source_id: int) -> None:
+    """Silinen kaynak için çalışan tüm worker ve senkronizasyon döngülerine dur sinyali gönderir."""
+    with _deleted_sources_lock:
+        _deleted_source_ids.add(source_id)
+        events = list(_source_stop_events.get(source_id, ()))
+    for ev in events:
+        ev.set()
+
+
+def is_source_deleted_signal(source_id: int) -> bool:
+    with _deleted_sources_lock:
+        return source_id in _deleted_source_ids
+
+
+_user_sync_guard_lock = threading.Lock()
+_running_user_sync_ids: set[int] = set()
+
+
+def _try_enter_user_sync(source_id: int) -> bool:
+    with _user_sync_guard_lock:
+        if source_id in _running_user_sync_ids:
+            return False
+        _running_user_sync_ids.add(source_id)
+        return True
+
+
+def _leave_user_sync(source_id: int) -> None:
+    with _user_sync_guard_lock:
+        _running_user_sync_ids.discard(source_id)
 
 def _source_exists(db: Session, source_id: int) -> bool:
+    if is_source_deleted_signal(source_id):
+        return False
     return db.query(Source.id).filter(Source.id == source_id).first() is not None
 
 
@@ -71,137 +106,6 @@ def create_user_source_card(
     raise VkScraperError("Kullanıcı profili çözümlenemedi.")
 
 
-def _upsert_follower_chunk(
-    db: Session,
-    source_id: int,
-    chunk_items: list[dict],
-    export_dir: str | None = None,
-) -> int:
-    """Takipçi bloğunu ORM yükü olmadan PostgreSQL ON CONFLICT ile toplu yazar."""
-    if not chunk_items:
-        return 0
-
-    site = settings.vk_api_origin
-    now = utcnow()
-    fetched_map: dict[int, dict] = {}
-
-    for item in chunk_items:
-        raw_id = item.get("vk_user_id") if item.get("vk_user_id") is not None else item.get("id")
-        if raw_id is None:
-            continue
-        vk_uid = int(raw_id)
-        screen_name = item.get("screen_name")
-        full_name = item.get("full_name") or item.get("name") or f"id{vk_uid}"
-        photo_url = item.get("photo_url") if item.get("photo_url") is not None else item.get("photo")
-        profile_url = (
-            item.get("profile_url")
-            or item.get("url")
-            or f"{site}/{screen_name or f'id{vk_uid}'}"
-        )
-        fetched_map[vk_uid] = {
-            "source_id": source_id,
-            "vk_user_id": vk_uid,
-            "full_name": full_name,
-            "screen_name": screen_name,
-            "photo_url": photo_url,
-            "profile_url": profile_url,
-            "is_following": True,
-            "first_seen_at": now,
-            "last_seen_at": now,
-            "unfollowed_at": None,
-        }
-
-    if not fetched_map:
-        return 0
-
-    bulk_upsert(
-        db,
-        UserFollower,
-        list(fetched_map.values()),
-        conflict_cols=["source_id", "vk_user_id"],
-        update_cols=["full_name", "screen_name", "photo_url", "profile_url",
-                     "last_seen_at", "is_following", "unfollowed_at"],
-    )
-    db.commit()
-    # Core INSERT nesne yüklemez; eskiden burada çağrılan expunge_all() çağıranın
-    # nesnelerini de session'dan koparıyordu (DetachedInstanceError).
-
-    if export_dir:
-        src_obj = db.query(Source).filter(Source.id == source_id).first()
-        if src_obj:
-            saved_rows = (
-                db.query(UserFollower)
-                .filter(
-                    UserFollower.source_id == source_id,
-                    UserFollower.vk_user_id.in_(list(fetched_map.keys())),
-                )
-                .all()
-            )
-            append_followers_jsonl(export_dir, src_obj, saved_rows)
-            for row in saved_rows:  # yalnızca bu blokta yüklenen satırları bellekten bırak
-                db.expunge(row)
-
-    return len(fetched_map)
-
-
-def _mark_unfollowed(db: Session, source_id: int, seen_ids: set[int]) -> int:
-    """Bu turda görülmeyen aktif takipçileri silmeden 'takipten çıktı' olarak işaretler."""
-    now = utcnow()
-    to_unfollow = [
-        row_id
-        for row_id, vk_uid in (
-            db.query(UserFollower.id, UserFollower.vk_user_id)
-            .filter(UserFollower.source_id == source_id, UserFollower.is_following.is_(True))
-            .yield_per(5000)
-        )
-        if vk_uid not in seen_ids
-    ]
-    for i in range(0, len(to_unfollow), 2000):
-        db.query(UserFollower).filter(UserFollower.id.in_(to_unfollow[i : i + 2000])).update(
-            {"is_following": False, "unfollowed_at": now}, synchronize_session=False
-        )
-    if to_unfollow:
-        db.commit()
-    return len(to_unfollow)
-
-
-def _build_followers_summary(
-    db: Session,
-    source_id: int,
-    *,
-    total_reported: int | None,
-    fetched_in_run: int,
-    error: str | None = None,
-) -> dict:
-    stored_total = db.query(UserFollower).filter(UserFollower.source_id == source_id).count()
-    sample_rows = (
-        db.query(UserFollower)
-        .filter(UserFollower.source_id == source_id)
-        .order_by(UserFollower.is_following.desc(), UserFollower.last_seen_at.desc())
-        .limit(50)
-        .all()
-    )
-    sample_list = [
-        {
-            "id": r.vk_user_id,
-            "name": r.full_name,
-            "photo": r.photo_url,
-            "url": r.profile_url,
-            "is_following": r.is_following,
-            "unfollowed_at": r.unfollowed_at.isoformat() if r.unfollowed_at else None,
-        }
-        for r in sample_rows
-    ]
-    return {
-        "accessible": error is None or stored_total > 0,
-        "total": total_reported if total_reported is not None else stored_total,
-        "stored_total": stored_total,
-        "fetched_in_run": fetched_in_run,
-        "sample": sample_list,
-        "error": error,
-    }
-
-
 def _sync_all_followers_unbounded(
     db: Session,
     source_id: int,
@@ -209,22 +113,37 @@ def _sync_all_followers_unbounded(
     client: VkClient,
     *,
     page_size: int = 1000,
-    parallel_pages: int = 10,
+    parallel_pages: int = 20,
     stop_event: threading.Event | None = None,
     export_dir: str | None = None,
 ) -> dict:
     """
-    Üst limit olmadan tüm takipçileri `parallel_pages` (varsayılan 10 x 1000 = 10.000)
-    bloklar halinde paralel çeker ve her blokta DB'ye yazar.
+    Tüm takipçileri `parallel_pages` bloklar halinde paralel çeker ve veritabanına
+    yazmadan doğrudan followers.jsonl dosyasına aktarır.
     """
     seen_ids: set[int] = set()
+    sample_list: list[dict] = []
     total_reported: int | None = None
     offset = 0
-    completed_cleanly = False
     last_error: str | None = None
 
+    src_obj = db.query(Source).filter(Source.id == source_id).first()
+    if not src_obj:
+        return {
+            "accessible": False,
+            "total": None,
+            "stored_total": 0,
+            "fetched_in_run": 0,
+            "sample": [],
+            "error": "Kaynak bulunamadı.",
+        }
+
+    # Yeni tarama başlarken bu kaynağın eski takipçi satırlarını temizle (üst üste birikmesin)
+    if export_dir:
+        clear_source_followers_jsonl(export_dir, source_id)
+
     while True:
-        if stop_event is not None and stop_event.is_set():
+        if is_source_deleted_signal(source_id) or (stop_event is not None and stop_event.is_set()):
             break
         if not _source_exists(db, source_id):
             break
@@ -233,13 +152,14 @@ def _sync_all_followers_unbounded(
         if total_reported is not None:
             offsets = [o for o in offsets if o < int(total_reported)]
         if not offsets:
-            completed_cleanly = True
             break
 
         page_results: dict[int, tuple[int | None, list[dict]]] = {}
         page_errors: dict[int, str] = {}
 
         def _pull_page(off: int) -> tuple[int, int | None, list[dict] | None, str | None]:
+            if is_source_deleted_signal(source_id) or (stop_event is not None and stop_event.is_set()):
+                return off, None, [], None
             try:
                 cnt, rows = fetch_user_followers_page(client, vk_owner_id, offset=off, count=page_size)
                 return off, cnt, rows, None
@@ -256,7 +176,10 @@ def _sync_all_followers_unbounded(
                 else:
                     page_results[off] = (cnt, rows or [])
 
-        chunk_to_save: list[dict] = []
+        if is_source_deleted_signal(source_id) or (stop_event is not None and stop_event.is_set()):
+            break
+
+        chunk_to_write: list[dict] = []
         stop_loop = False
 
         for off in sorted(offsets):
@@ -270,7 +193,6 @@ def _sync_all_followers_unbounded(
                 total_reported = int(cnt)
 
             if not rows:
-                completed_cleanly = True
                 stop_loop = True
                 break
 
@@ -280,10 +202,30 @@ def _sync_all_followers_unbounded(
                     uid_int = int(uid)
                     if uid_int not in seen_ids:
                         seen_ids.add(uid_int)
-                        chunk_to_save.append(r)
+                        chunk_to_write.append(r)
+                        if len(sample_list) < 50:
+                            sample_list.append(
+                                {
+                                    "id": uid_int,
+                                    "name": r.get("full_name") or f"id{uid_int}",
+                                    "screen_name": r.get("screen_name"),
+                                    "photo": r.get("photo_url"),
+                                    "url": r.get("profile_url"),
+                                    "is_following": True,
+                                }
+                            )
 
-        if chunk_to_save:
-            _upsert_follower_chunk(db, source_id, chunk_to_save, export_dir=export_dir)
+        if not chunk_to_write:
+            # Dönen sayfalarda hiç yeni benzersiz takipçi kalmadıysa tekrarlı çekimi durdur
+            break
+
+        if not _source_exists(db, source_id):
+            break
+
+        if export_dir:
+            append_followers_jsonl(export_dir, src_obj, chunk_to_write)
+
+        try:
             src_progress = db.query(Source).filter(Source.id == source_id).first()
             if src_progress:
                 p_dict = dict(src_progress.profile_data or {})
@@ -292,105 +234,39 @@ def _sync_all_followers_unbounded(
                 f_dict["accessible"] = True
                 f_dict["total"] = total_reported or len(seen_ids)
                 f_dict["fetched_in_run"] = len(seen_ids)
-                f_dict["stored_total"] = max(int(f_dict.get("stored_total") or 0), len(seen_ids))
+                f_dict["stored_total"] = len(seen_ids)
+                f_dict["sample"] = sample_list
                 ex_dict["followers"] = f_dict
                 p_dict["extras"] = ex_dict
                 src_progress.profile_data = p_dict
+                if not _source_exists(db, source_id):
+                    db.rollback()
+                    stop_loop = True
+                    break
                 db.commit()
+        except StaleDataError:
+            db.rollback()
+            stop_loop = True
+            break
 
         if stop_loop:
             break
 
-        offset += len(offsets) * page_size
-        if total_reported is not None and offset >= int(total_reported):
-            completed_cleanly = True
+        if total_reported is not None and len(seen_ids) >= int(total_reported):
             break
 
-    # Yalnızca tarama hatasız ve kesintisiz tamamlandıysa takibi bırakanları işaretle
-    # Yalnızca tarama hatasız ve eksiksiz bittiyse işaretle; yarım taramada
-    # çekilemeyen takipçiler yanlışlıkla "takipten çıktı" sayılmasın.
-    if completed_cleanly and not last_error and seen_ids and _source_exists(db, source_id):
-        _mark_unfollowed(db, source_id, seen_ids)
+        offset += len(offsets) * page_size
+        if total_reported is not None and offset >= int(total_reported):
+            break
 
-    return _build_followers_summary(
-        db,
-        source_id,
-        total_reported=total_reported,
-        fetched_in_run=len(seen_ids),
-        error=last_error,
-    )
-
-
-def run_user_source_sync(
-    db: Session,
-    source_id: int,
-    *,
-    follower_page_size: int = 1000,
-    export_dir: str | None = None,
-) -> Source | None:
-    """Kullanıcı profili, extras ve tüm takipçileri limit koymadan arka planda doldurur."""
-    source = db.query(Source).filter(Source.id == source_id).first()
-    if not source:
-        return None
-    if source.source_type != "user":
-        source.sync_status = "ready"
-        source.sync_error = None
-        db.commit()
-        return source
-
-    source.sync_status = "processing"
-    source.sync_error = None
-    db.commit()
-
-    vk_client = VkClient(request_delay=0.0)
-    ref_or_id = str(source.vk_owner_id)
-
-    try:
-        for event in resolve_user(vk_client, ref_or_id):
-            if event.get("stage") == "card":
-                continue
-            if not _source_exists(db, source_id):
-                db.rollback()
-                return None
-            updated = _update_source_profile_data(db, source_id, payload=event.get("data") or {})
-            if not updated:
-                return None
-
-        current = db.query(Source).filter(Source.id == source_id).first()
-        if not current:
-            return None
-
-        followers_summary = _sync_all_followers_unbounded(
-            db,
-            source_id,
-            current.vk_owner_id,
-            vk_client,
-            page_size=follower_page_size,
-            parallel_pages=settings.follower_parallel_pages,
-            export_dir=export_dir,
-        )
-        _update_source_profile_data(db, source_id, followers_summary=followers_summary)
-    
-        final_src = db.query(Source).filter(Source.id == source_id).first()
-        if not final_src:
-            return None
-        final_src.sync_status = "ready"
-        final_src.sync_error = None
-        db.commit()
-        db.refresh(final_src)
-        if export_dir:
-            append_source_jsonl(export_dir, final_src)
-        return final_src
-
-    except Exception as exc:
-        db.rollback()
-        failed_src = db.query(Source).filter(Source.id == source_id).first()
-        if failed_src:
-            failed_src.sync_status = "failed"
-            failed_src.sync_error = str(exc)
-            db.commit()
-        raise
-
+    return {
+        "accessible": last_error is None or len(seen_ids) > 0,
+        "total": total_reported if total_reported is not None else len(seen_ids),
+        "stored_total": len(seen_ids),
+        "fetched_in_run": len(seen_ids),
+        "sample": sample_list,
+        "error": last_error,
+    }
 
 def _update_source_profile_data(
     db: Session,
@@ -399,6 +275,10 @@ def _update_source_profile_data(
     payload: dict | None = None,
     followers_summary: dict | None = None,
 ) -> Source | None:
+    if not _source_exists(db, source_id):
+        db.rollback()
+        return None
+
     current = db.query(Source).filter(Source.id == source_id).first()
     if not current:
         return None
@@ -427,9 +307,128 @@ def _update_source_profile_data(
         profile_dict["extras"] = extras_dict
         current.profile_data = profile_dict
 
-    db.commit()
-    db.refresh(current)
+    if not _source_exists(db, source_id):
+        db.rollback()
+        return None
+
+    try:
+        db.commit()
+        db.refresh(current)
+    except StaleDataError:
+        db.rollback()
+        return None
+
     return current
+
+
+def run_user_source_sync(
+    db: Session,
+    source_id: int,
+    *,
+    follower_page_size: int = 1000,
+    export_dir: str | None = None,
+) -> Source | None:
+    """Kullanıcı profili, extras ve takipçileri arka planda çekip JSONL'e yazar."""
+    if not _source_exists(db, source_id):
+        return None
+    if not _try_enter_user_sync(source_id):
+        return db.query(Source).filter(Source.id == source_id).first()
+
+    try:
+        source = db.query(Source).filter(Source.id == source_id).first()
+        if not source:
+            return None
+        if source.source_type != "user":
+            source.sync_status = "ready"
+            source.sync_error = None
+            try:
+                db.commit()
+            except StaleDataError:
+                db.rollback()
+                return None
+            return source
+
+        source.sync_status = "processing"
+        source.sync_error = None
+        try:
+            db.commit()
+        except StaleDataError:
+            db.rollback()
+            return None
+
+        vk_client = VkClient(request_delay=0.0)
+        ref_or_id = str(source.vk_owner_id)
+
+        for event in resolve_user(vk_client, ref_or_id):
+            if is_source_deleted_signal(source_id):
+                db.rollback()
+                return None
+            if event.get("stage") == "card":
+                continue
+            if not _source_exists(db, source_id):
+                db.rollback()
+                return None
+            updated = _update_source_profile_data(db, source_id, payload=event.get("data") or {})
+            if not updated:
+                return None
+
+        if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
+            db.rollback()
+            return None
+
+        current = db.query(Source).filter(Source.id == source_id).first()
+        if not current:
+            return None
+
+        followers_summary = _sync_all_followers_unbounded(
+            db,
+            source_id,
+            int(current.vk_owner_id),
+            vk_client,
+            page_size=follower_page_size,
+            parallel_pages=settings.follower_parallel_pages,
+            export_dir=export_dir,
+        )
+        if is_source_deleted_signal(source_id) or not _source_exists(db, source_id):
+            db.rollback()
+            return None
+
+        _update_source_profile_data(db, source_id, followers_summary=followers_summary)
+        if not _source_exists(db, source_id):
+            db.rollback()
+            return None
+
+        final_src = db.query(Source).filter(Source.id == source_id).first()
+        if not final_src:
+            return None
+        final_src.sync_status = "ready"
+        final_src.sync_error = None
+        db.commit()
+        db.refresh(final_src)
+        if export_dir and _source_exists(db, source_id):
+            append_source_jsonl(export_dir, final_src)
+        return final_src
+
+    except StaleDataError:
+        db.rollback()
+        return None
+    except Exception as exc:
+        db.rollback()
+        if not _source_exists(db, source_id):
+            return None
+        failed_src = db.query(Source).filter(Source.id == source_id).first()
+        if failed_src:
+            try:
+                failed_src.sync_status = "failed"
+                failed_src.sync_error = str(exc)
+                db.commit()
+            except StaleDataError:
+                db.rollback()
+        if is_source_deleted_signal(source_id):
+            return None
+        raise
+    finally:
+        _leave_user_sync(source_id)
 
 
 def list_sources(db: Session) -> list[Source]:
@@ -493,44 +492,17 @@ def update_source(db: Session, source_id: int, *, is_active: bool) -> Source:
 
 
 def delete_source(db: Session, source_id: int) -> None:
-    """Kaynağı veritabanından siler."""
+    """Kaynağı durdurur ve veritabanından siler."""
     source = db.query(Source).filter(Source.id == source_id).first()
     if not source:
         raise LookupError("Kaynak bulunamadı.")
-    db.delete(source)
+
+    mark_source_deleted(source_id)
+    db.expire_all()
+    time.sleep(0.15)
+
+    db.execute(sa_delete(Source).where(Source.id == source_id))
     db.commit()
-
-
-def upsert_user_followers(
-    db: Session,
-    source_id: int,
-    followers_data: list[dict],
-    total_reported: int | None = None,
-    fetched_in_run: int | None = None,
-    mark_missing_as_unfollowed: bool = True,
-    export_dir: str | None = None,
-) -> dict:
-    """Tek seferlik takipçi listesi güncelleme yardımcısı."""
-    if not _source_exists(db, source_id):
-        db.rollback()
-        return {
-            "accessible": False,
-            "total": None,
-            "stored_total": 0,
-            "fetched_in_run": 0,
-            "sample": [],
-            "error": "Kaynak bulunamadı.",
-        }
-    saved_cnt = _upsert_follower_chunk(db, source_id, followers_data or [], export_dir=export_dir)
-    if mark_missing_as_unfollowed:  # parametre eskiden hiç kullanılmıyordu
-        seen = {int(f.get("vk_user_id") or f.get("id")) for f in followers_data or []}
-        _mark_unfollowed(db, source_id, seen)
-    return _build_followers_summary(
-        db,
-        source_id,
-        total_reported=total_reported,
-        fetched_in_run=fetched_in_run if fetched_in_run is not None else saved_cnt,
-    )
 
 
 def list_users_followers(
@@ -539,34 +511,32 @@ def list_users_followers(
     *,
     q: str | None = None,
     only_unfollowed: bool = False,
-    status: str | None = None,  # "all" | "following" | "unfollowed"
     page: int = 1,
     page_size: int = 25,
 ) -> dict:
-    """Bir kaynağın hem aktif takipçilerini hem takipten çıkanlarını etiketli olarak döner."""
-    query = db.query(UserFollower).filter(UserFollower.source_id == source_id)
+    """Profil verisindeki örnek takipçi listesini arama ve sayfalama ile döner."""
+    source = db.query(Source).filter(Source.id == source_id).first()
+    if not source or only_unfollowed:
+        return {"total": 0, "page": page, "page_size": page_size, "total_pages": 1, "items": []}
 
-    effective_status = status or ("unfollowed" if only_unfollowed else "all")
-    if effective_status == "unfollowed":
-        query = query.filter(UserFollower.is_following.is_(False))
-    elif effective_status == "following":
-        query = query.filter(UserFollower.is_following.is_(True))
+    profile = source.profile_data or {}
+    extras = profile.get("extras") or {}
+    followers_info = extras.get("followers") or {}
+    raw_items = list(followers_info.get("sample") or [])
 
     if q and q.strip():
-        term = f"%{q.strip()}%"
-        query = query.filter(
-            (UserFollower.full_name.ilike(term))
-            | (UserFollower.screen_name.ilike(term))
-            | (UserFollower.profile_url.ilike(term))
-        )
+        term = q.strip().lower()
+        raw_items = [
+            item
+            for item in raw_items
+            if term in str(item.get("name", "")).lower()
+            or term in str(item.get("screen_name", "")).lower()
+            or term in str(item.get("url", "")).lower()
+        ]
 
-    total = query.count()
-    items = (
-        query.order_by(UserFollower.is_following.desc(), UserFollower.last_seen_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
+    total = len(raw_items)
+    start = (page - 1) * page_size
+    sliced = raw_items[start : start + page_size]
 
     return {
         "total": total,
@@ -575,22 +545,20 @@ def list_users_followers(
         "total_pages": max(1, (total + page_size - 1) // page_size),
         "items": [
             {
-                "id": r.vk_user_id,
-                "name": r.full_name,
-                "screen_name": r.screen_name,
-                "photo": r.photo_url,
-                "url": r.profile_url,
-                "is_following": r.is_following,
-                "is_unfollowed": not r.is_following,
-                "status": "following" if r.is_following else "unfollowed",
-                "status_label": "Takipçi" if r.is_following else "Takipten Çıktı",
-                "first_seen_at": r.first_seen_at.isoformat() if r.first_seen_at else None,
-                "last_seen_at": r.last_seen_at.isoformat() if r.last_seen_at else None,
-                "unfollowed_at": r.unfollowed_at.isoformat() if r.unfollowed_at else None,
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "screen_name": item.get("screen_name"),
+                "photo": item.get("photo"),
+                "url": item.get("url"),
+                "is_following": True,
+                "is_unfollowed": False,
+                "status": "following",
+                "status_label": "Takipçi",
             }
-            for r in items
+            for item in sliced
         ],
     }
+
 
 def sync_user_profile(
     db: Session,
@@ -600,56 +568,61 @@ def sync_user_profile(
     stop_event: threading.Event | None = None,
     export_dir: str | None = None,
 ) -> Source:
-    """Kullanıcı profilini, ekstra alanlarını ve tüm takipçilerini (sınırsız) günceller."""
+    """Kullanıcı profilini, ekstra alanlarını ve tüm takipçilerini çekip JSONL'e yazar."""
     source = db.query(Source).filter(Source.id == source_id).first()
     if not source:
         raise LookupError("Kaynak bulunamadı.")
     if source.source_type != "user":
         raise ValueError("Profil ve takipçi senkronizasyonu yalnızca kullanıcı kaynakları içindir.")
 
-    client = vk_client or VkClient(request_delay=0.0)
-    active_event = stop_event or threading.Event()
-    source_owner_id = source.vk_owner_id
+    if not _try_enter_user_sync(source_id):
+        return source
 
-    fresh = {}
-    for event in resolve_user(client, str(source_owner_id)):
-        fresh = event["data"]
+    try:
+        client = vk_client or VkClient(request_delay=0.0)
+        active_event = stop_event or threading.Event()
+        source_owner_id = source.vk_owner_id
 
-    if not _source_exists(db, source_id):
-        db.rollback()
-        raise LookupError("Kaynak işlem sırasında silindi.")
+        fresh = {}
+        for event in resolve_user(client, str(source_owner_id)):
+            fresh = event["data"]
 
-    updated = _update_source_profile_data(db, source.id, payload=fresh)
-    if not updated:
-        raise LookupError("Kaynak işlem sırasında silindi.")
-
-    if not active_event.is_set():
-        followers_summary = _sync_all_followers_unbounded(
-            db,
-            source_id,
-            int(source.vk_owner_id),
-            client,
-            page_size=1000,
-            parallel_pages=20,
-            stop_event=stop_event,
-            export_dir=export_dir,
-        )
-        _update_source_profile_data(
-            db,
-            source_id,
-            followers_summary=followers_summary,
-        )
-        updated = db.get(Source, source_id)
-        if updated is None:
+        if not _source_exists(db, source_id):
+            db.rollback()
             raise LookupError("Kaynak işlem sırasında silindi.")
 
-    if export_dir:
-        append_source_jsonl(export_dir, updated)
-    return updated
+        updated = _update_source_profile_data(db, source.id, payload=fresh)
+        if updated is None or not _source_exists(db, source_id):
+            db.rollback()
+            raise LookupError("Kaynak senkronizasyon sırasında silindi.")
 
+        if not active_event.is_set():
+            followers_summary = _sync_all_followers_unbounded(
+                db,
+                source_id,
+                int(source.vk_owner_id),
+                client,
+                page_size=page_size,
+                parallel_pages=settings.follower_parallel_pages,
+                stop_event=stop_event,
+                export_dir=export_dir,
+            )
+            _update_source_profile_data(
+                db,
+                source_id,
+                followers_summary=followers_summary,
+            )
+            updated = db.get(Source, source_id)
+            if updated is None:
+                raise LookupError("Kaynak işlem sırasında silindi.")
+
+        if export_dir:
+            append_source_jsonl(export_dir, updated)
+        return updated
+    finally:
+        _leave_user_sync(source_id)
 
 def search_vk_communities(query: str, limit: int = 8) -> list[dict]:
     """VK üzerinden canlı topluluk araması yapar."""
     client = VkClient(request_delay=0.0, max_retries=1)
     return search_communities(client, query.strip(), count=limit)
-

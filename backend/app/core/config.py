@@ -20,10 +20,10 @@ class Settings(BaseSettings):
     # --- Eşzamanlılık (tek yerden yönetilir) ---
     task_workers: int = 24              # arka plan kuyruğunu tüketen işçi sayısı
     collection_workers: int = 16         # bir taramada paralel taranan kaynak sayısı
-    comment_post_workers: int = 12       # yorum tamamlamada paralel gönderi sayısı
-    comment_page_workers: int = 8       # bir gönderinin yorum sayfaları
+    comment_post_workers: int = 12       # yorum çekiminde paralel gönderi sayısı
+    comment_page_workers: int = 8        # bir gönderinin yorum sayfaları
     comment_thread_workers: int = 12     # bir yorumun alt yanıt sayfaları
-    follower_parallel_pages: int = 20   # takipçi çekiminde paralel sayfa sayısı
+    follower_parallel_pages: int = 20    # takipçi çekiminde paralel sayfa sayısı
 
     # --- Token havuzu ---
     token_pool_size: int = 40
@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     vk_api_base: str = "https://web.api.vk.ru"
     vk_login_base: str = "https://login.vk.ru"
     vk_app_id: int = 6287487
-    vk_app_secret: str = "QbYic1K3lEV5kTGiqlq2"          
+    vk_app_secret: str = "QbYic1K3lEV5kTGiqlq2"
     vk_api_version: str = "5.289"
     vk_post_per_page: int = 20
     vk_anonymous_scopes: str = (
@@ -49,8 +49,7 @@ class Settings(BaseSettings):
     vk_error_not_found: set[int] = {15, 18, 30, 113, 125, 203, 204, 220}
 
     # --- Dışa aktarım ---
-    # API'den gelen export_dir yalnızca bu klasörün ALTINDA olabilir (path traversal koruması).
-    export_base_dir: Path = Path.home() / "vk_exports"
+    default_export_dir: str = str(Path.home() / "Desktop" / "vk_exports")
 
     @property
     def vk_api_headers(self) -> dict[str, str]:

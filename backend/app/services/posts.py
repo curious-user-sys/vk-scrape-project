@@ -3,27 +3,35 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import logging
 import math
-import threading
-from typing import Callable
+from typing import Any, Callable
+import re
 
-from sqlalchemy import asc, desc, func
+from sqlalchemy import asc, desc
 from sqlalchemy.orm import Session, joinedload
 
-from app.db.session import SessionLocal
+from app.core.config import settings
 from app.exceptions.exceptions import VkNotFoundError
-from app.models.vk import Comment, Post, Source
+from app.models.vk import Post, Source
 from app.scraper.vk_client import VkClient
 from app.scraper.wall import fetch_all_comments, fetch_comments
-from app.core.config import settings
 from app.services.jsonl_exporter import append_comments_jsonl
-from app.services.upserts import upsert_comments  # noqa: F401  (toplu upsert)
 
 logger = logging.getLogger(__name__)
 
-# Aynı comments_count değeri için zaten tam tarama yapılmış postları takip eder
-_synced_comment_counts_lock = threading.Lock()
-_synced_comment_counts: dict[int, int] = {}
 
+_WALL_OWNER_RE = re.compile(r"/wall(-?\d+)_\d+")
+
+import re
+
+_WALL_OWNER_RE = re.compile(r"/wall(-?\d+)_\d+")
+
+
+def _resolve_post_owner_id(post: Post) -> int:
+    if post.url:
+        match = _WALL_OWNER_RE.search(post.url)
+        if match:
+            return int(match.group(1))
+    return int(post.source.vk_owner_id)
 
 def list_posts(
     db: Session,
@@ -118,9 +126,9 @@ def sync_comments(
     page: int = 1,
     page_size: int = 10,
     client: VkClient | None = None,
-    export_dir: str | None = None
+    export_dir: str | None = None,
 ) -> dict:
-    """Gönderi yorumlarını VK'dan çeker, DB'ye kaydeder ve sayfalanmış sonucu döner."""
+    """Gönderi yorumlarını VK'dan anlık çeker, varsa JSONL'e yazar ve sayfalanmış sonucu döner."""
     post = (
         db.query(Post)
         .options(joinedload(Post.source))
@@ -146,24 +154,15 @@ def sync_comments(
     vk_client = client or VkClient(request_delay=0.0, max_retries=2)
     fetched = fetch_comments(
         vk_client,
-        owner_id=post.source.vk_owner_id,
+        owner_id=_resolve_post_owner_id(post),
         post_id=post.vk_post_id,
         offset=offset,
         count=page_size,
         thread_items_count=page_size,
     )
 
-    added, updated = upsert_comments(db, post.id, fetched["flat_comments"])
-    db.commit()
-
     if export_dir and fetched["flat_comments"]:
-        vk_cids = [c["vk_comment_id"] for c in fetched["flat_comments"]]
-        saved_comments = (
-            db.query(Comment)
-            .filter(Comment.post_id == post.id, Comment.vk_comment_id.in_(vk_cids))
-            .all()
-        )
-        append_comments_jsonl(export_dir, saved_comments, post=post)
+        append_comments_jsonl(export_dir, fetched["flat_comments"], post=post)
 
     current_level = fetched["current_level_count"]
     total_count = fetched["total_count"]
@@ -175,146 +174,61 @@ def sync_comments(
         "page": page,
         "page_size": page_size,
         "has_more": has_more,
-        "added_count": added,
-        "updated_count": updated,
+        "added_count": 0,
+        "updated_count": 0,
         "items": fetched["comments"],
     }
 
-def _sync_single_post_all_comments(
-    post_id: int,
+
+def collect_posts_comments_to_jsonl(
     vk_client: VkClient,
-    export_dir: str | None = None,
-) -> tuple[int, int]:
-    """Tek bir gönderinin tüm yorumlarını kendi DB oturumuyla çekip kaydeder."""
-    db = SessionLocal()
-    reported_count = 0
-    try:
-        post = (
-            db.query(Post)
-            .options(joinedload(Post.source))
-            .filter(Post.id == post_id)
-            .first()
-        )
-        if not post or not post.source:
-            return 0, 0
-
-        reported_count = int(post.comments_count or 0)
-        if reported_count <= 0:
-            return 0, 0
-        fetched = fetch_all_comments(
-            vk_client,
-            owner_id=post.source.vk_owner_id,
-            post_id=post.vk_post_id,
-            page_size=100,
-            thread_items_count=10,
-            max_page_workers=settings.comment_page_workers,
-        )
-
-        flat_items = fetched["flat_comments"]
-        added, updated = upsert_comments(db, post.id, flat_items)
-        db.commit()
-
-        if export_dir and flat_items:
-            vk_cids = [c["vk_comment_id"] for c in flat_items]
-            saved_comments = (
-                db.query(Comment)
-                .filter(Comment.post_id == post.id, Comment.vk_comment_id.in_(vk_cids))
-                .all()
-            )
-            append_comments_jsonl(export_dir, saved_comments, post=post)
-
-        with _synced_comment_counts_lock:
-            _synced_comment_counts[post.id] = reported_count
-
-        return added, updated
-    except VkNotFoundError as exc:
-        db.rollback()
-        with _synced_comment_counts_lock:
-            _synced_comment_counts[post_id] = reported_count
-        logger.info("Post #%s yorumlara kapalı veya silinmiş, atlanıyor: %s", post_id, exc)
-        return 0, 0
-    except Exception as exc:
-        db.rollback()
-        logger.warning("Post #%s yorumları çekilemedi: %s", post_id, exc)
-        return 0, 0
-    finally:
-        db.close()
-
-
-def sync_missing_comments_batch(
-    db: Session,
-    *,
-    source_type: str | None = None,
-    export_dir: str | None = None,
-    max_workers: int = 6,
-    batch_limit: int = 250,
+    source: Source,
+    posts_batch: list[dict[str, Any]],
+    export_dir: str | None,
     should_stop: Callable[[], bool] | None = None,
-) -> dict:
+) -> int:
     """
-    Yorumu hiç çekilmemiş veya eksik kalmış (DB yorum sayısı < post.comments_count)
-    gönderileri bulur ve paralel worker'larla yorumlarını tamamlar.
+    Paketteki yorumlu gönderilerin yorumlarını o anda çoklu işçiyle çeker ve
+    veritabanına yazmadan doğrudan comments.jsonl dosyasına aktarır.
     """
-    vk_client = VkClient(request_delay=0.0, max_retries=2)
-    total_posts_processed = 0
-    total_added = 0
-    total_updated = 0
+    if not export_dir:
+        return 0
 
-    while True:
+    target_posts = [p for p in posts_batch if (p.get("comments_count") or 0) > 0]
+    if not target_posts:
+        return 0
+
+    owner_id = source.vk_owner_id
+    written_total = 0
+
+    def _pull_one(post_item: dict[str, Any]) -> int:
         if should_stop is not None and should_stop():
-            break
-
-        comment_counts_subq = (
-            db.query(
-                Comment.post_id.label("post_id"),
-                func.count(Comment.id).label("db_count"),
+            return 0
+        vk_post_id = int(post_item["vk_post_id"])
+        post_owner_id = int(post_item.get("owner_id") or source.vk_owner_id)
+        try:
+            fetched = fetch_all_comments(
+                vk_client,
+                owner_id=post_owner_id,
+                post_id=vk_post_id,
+                page_size=100,
+                thread_items_count=10,
+                max_page_workers=settings.comment_page_workers,
             )
-            .group_by(Comment.post_id)
-            .subquery()
-        )
+            flat_items = fetched["flat_comments"]
+            if flat_items:
+                append_comments_jsonl(export_dir, flat_items, post=post_item, source=source)
+            return len(flat_items)
+        except VkNotFoundError:
+            return 0
+        except Exception as exc:
+            logger.warning("Post #%s yorumları çekilemedi: %s", vk_post_id, exc)
+            return 0
 
-        q = (
-            db.query(
-                Post.id,
-                Post.comments_count,
-                func.coalesce(comment_counts_subq.c.db_count, 0).label("db_count"),
-            )
-            .join(Source, Post.source_id == Source.id)
-            .outerjoin(comment_counts_subq, Post.id == comment_counts_subq.c.post_id)
-            .filter(Post.comments_count > 0)
-            .filter(func.coalesce(comment_counts_subq.c.db_count, 0) < Post.comments_count)
-        )
-        if source_type in ("community", "user"):
-            q = q.filter(Source.source_type == source_type)
+    workers = max(1, min(settings.comment_post_workers, len(target_posts)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_pull_one, item) for item in target_posts]
+        for fut in as_completed(futures):
+            written_total += fut.result()
 
-        candidates = q.order_by(desc(Post.published_at)).limit(batch_limit * 2).all()
-
-        with _synced_comment_counts_lock:
-            target_post_ids = [
-                int(pid)
-                for pid, c_count, _ in candidates
-                if _synced_comment_counts.get(int(pid)) != int(c_count or 0)
-            ][:batch_limit]
-
-        if not target_post_ids:
-            break
-
-        workers = max(1, min(max_workers, len(target_post_ids)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [
-                pool.submit(_sync_single_post_all_comments, pid, vk_client, export_dir)
-                for pid in target_post_ids
-            ]
-            for fut in as_completed(futures):
-                added, updated = fut.result()
-                total_posts_processed += 1
-                total_added += added
-                total_updated += updated
-
-        db.expire_all()
-
-    return {
-        "posts_processed": total_posts_processed,
-        "added": total_added,
-        "updated": total_updated,
-    }
-
+    return written_total

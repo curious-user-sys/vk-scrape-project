@@ -1,4 +1,4 @@
-# app/services/json_exporter.py
+# app/services/jsonl_exporter.py
 from __future__ import annotations
 
 import json
@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any, Iterable
 from uuid import UUID
 
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import func, inspect as sa_inspect
+from sqlalchemy.orm import Session
 
-from app.models.vk import Comment, Post, ScrapeRun, Source, UserFollower
+from app.models.vk import Post, ScrapeRun, Source
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
@@ -25,6 +25,36 @@ _EXPORT_PROGRESS: dict[str, Any] = {
     "metrics": {},
 }
 
+def clear_source_followers_jsonl(
+    export_dir: str | os.PathLike[str] | None,
+    source_id: int,
+) -> None:
+    """Yeni takipçi taraması başlamadan önce ilgili kaynağın eski takipçi satırlarını temizler."""
+    base_dir = resolve_export_dir(export_dir)
+    if base_dir is None:
+        return
+
+    out_file = base_dir / "followers.jsonl"
+    if not out_file.exists():
+        return
+
+    lock = _get_lock(out_file)
+    with lock:
+        if not out_file.exists():
+            return
+        tmp_file = out_file.with_suffix(".jsonl.tmp")
+        with out_file.open("r", encoding="utf-8") as src_f, tmp_file.open("w", encoding="utf-8") as dst_f:
+            for line in src_f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if obj.get("target_source_id") == source_id:
+                        continue
+                except Exception:
+                    pass
+                dst_f.write(line)
+        tmp_file.replace(out_file)
 
 def _init_export_progress(totals: dict[str, int], selected: set[str]) -> None:
     with _EXPORT_PROGRESS_LOCK:
@@ -78,6 +108,7 @@ def get_export_progress() -> dict[str, Any]:
             "metrics": {k: dict(v) for k, v in _EXPORT_PROGRESS.get("metrics", {}).items()},
         }
 
+
 def request_cancel_export() -> None:
     """Devam eden sunucu tarafı JSONL dışa aktarım döngüsünü durdurur."""
     _export_cancel_event.set()
@@ -101,7 +132,7 @@ def _get_lock(file_path: Path) -> threading.Lock:
 
 
 def resolve_export_dir(export_dir: str | os.PathLike[str] | None) -> Path | None:
-    """Kullanıcının verdiği path'i (veya VK_JSONL_EXPORT_DIR env değerini) doğrular ve oluşturur."""
+    """Kullanıcının verdiği path'i (veya VK_JSONL_EXPORT_DIR env değerini) çözümler ve oluşturur."""
     raw = (
         str(export_dir).strip()
         if export_dir is not None
@@ -111,14 +142,7 @@ def resolve_export_dir(export_dir: str | os.PathLike[str] | None) -> Path | None
     if not raw:
         return None
 
-    from app.core.config import settings
-
-    base = Path(settings.export_base_dir).expanduser().resolve()
-    candidate = Path(raw).expanduser()
-    target = (candidate if candidate.is_absolute() else base / candidate).resolve()
-    # Path traversal koruması: hedef, izin verilen ana klasörün içinde olmalı
-    if target != base and base not in target.parents:
-        raise ValueError(f"Dışa aktarım klasörü {base} altında olmalıdır.")
+    target = Path(raw).expanduser().resolve()
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -138,7 +162,7 @@ def _json_default(val: Any) -> Any:
 
 
 def _model_to_full_dict(obj: Any) -> dict[str, Any]:
-    """SQLAlchemy modelindeki TÜM veritabanı kolonlarını eksiksiz sözlüğe çevirir."""
+    """SQLAlchemy modelindeki veya sözlükteki tüm alanları sözlüğe çevirir."""
     if isinstance(obj, dict):
         return dict(obj)
     mapper = sa_inspect(obj).mapper
@@ -180,7 +204,7 @@ def append_source_jsonl(
     export_dir: str | os.PathLike[str] | None,
     source: Source,
 ) -> Path | None:
-    """Topluluk veya Kişi kaynağının veritabanındaki TÜM alanlarını JSONL'ye yazar."""
+    """Topluluk veya Kişi kaynağının veritabanındaki tüm alanlarını JSONL'ye yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
@@ -199,10 +223,10 @@ def append_source_jsonl(
 
 def append_posts_jsonl(
     export_dir: str | os.PathLike[str] | None,
-    posts: Iterable[Post],
+    posts: Iterable[Post | dict[str, Any]],
     source: Source | None = None,
 ) -> Path | None:
-    """Post kayıtlarının veritabanındaki TÜM kolonlarını posts.jsonl dosyasına yazar."""
+    """Post kayıtlarını doğrudan posts.jsonl dosyasına yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
@@ -210,7 +234,7 @@ def append_posts_jsonl(
     out_file = base_dir / "posts.jsonl"
     rows: list[dict[str, Any]] = []
     for p in posts:
-        src = source or getattr(p, "source", None)
+        src = source or (None if isinstance(p, dict) else getattr(p, "source", None))
         rows.append(
             {
                 "record_type": "post",
@@ -226,57 +250,62 @@ def append_posts_jsonl(
 def append_followers_jsonl(
     export_dir: str | os.PathLike[str] | None,
     source: Source,
-    followers: Iterable[UserFollower],
+    followers: Iterable[dict[str, Any]],
 ) -> Path | None:
-    """UserFollower tablosundaki TÜM kolonları ve takip durum etiketini followers.jsonl dosyasına yazar."""
+    """Çekilen takipçileri veritabanına yazmadan doğrudan followers.jsonl dosyasına ekler."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
 
     out_file = base_dir / "followers.jsonl"
     target_meta = {
-        "target_source_id": source.id,
-        "target_vk_owner_id": source.vk_owner_id,
-        "target_screen_name": source.screen_name,
-        "target_title": source.title,
-        "target_url": source.url,
+        "user": source.title,
+        "user_url": source.url,
     }
-    rows = []
-    for f in followers:
-        is_following = bool(getattr(f, "is_following", True))
-        rows.append(
-            {
-                "record_type": "follower",
-                "status": "following" if is_following else "unfollowed",
-                "status_label": "Takipçi" if is_following else "Takipten Çıktı",
-                **target_meta,
-                **_model_to_full_dict(f),
-            }
-        )
+    rows = [
+        {
+            "record_type": "follower",
+            **target_meta,
+            **_model_to_full_dict(f),
+        }
+        for f in followers
+    ]
     _append_rows(out_file, rows)
     return out_file
 
 
 def append_comments_jsonl(
     export_dir: str | os.PathLike[str] | None,
-    comments: Iterable[Comment],
-    post: Post | None = None,
+    comments: Iterable[dict[str, Any]],
+    post: Post | dict[str, Any] | None = None,
+    source: Source | None = None,
 ) -> Path | None:
-    """Comment tablosundaki TÜM kolonları comments.jsonl dosyasına yazar."""
+    """Çekilen yorumları ve alt yanıtları doğrudan comments.jsonl dosyasına yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
 
     out_file = base_dir / "comments.jsonl"
+    if isinstance(post, dict):
+        vk_post_id = post.get("vk_post_id")
+        post_url = post.get("url")
+        src = source
+    elif post is not None:
+        vk_post_id = post.vk_post_id
+        post_url = post.url
+        src = source or getattr(post, "source", None)
+    else:
+        vk_post_id = None
+        post_url = None
+        src = source
+
     rows: list[dict[str, Any]] = []
     for c in comments:
-        p = post or getattr(c, "post", None)
-        src = getattr(p, "source", None) if p is not None else None
         rows.append(
             {
                 "record_type": "comment",
-                "vk_post_id": p.vk_post_id if p is not None else None,
-                "post_url": p.url if p is not None else None,
+                "vk_post_id": vk_post_id,
+                "post_url": post_url,
                 **_source_context(src),
                 **_model_to_full_dict(c),
             }
@@ -289,7 +318,7 @@ def append_scrape_run_jsonl(
     export_dir: str | os.PathLike[str] | None,
     run: ScrapeRun,
 ) -> Path | None:
-    """ScrapeRun tablosundaki TÜM kolonları scrape_runs.jsonl dosyasına yazar."""
+    """ScrapeRun kaydını scrape_runs.jsonl dosyasına yazar."""
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
         return None
@@ -297,6 +326,7 @@ def append_scrape_run_jsonl(
     out_file = base_dir / "scrape_runs.jsonl"
     _append_rows(out_file, [{"record_type": "scrape_run", **_model_to_full_dict(run)}])
     return out_file
+
 
 def export_all_db_to_jsonl(
     db: Session,
@@ -306,9 +336,7 @@ def export_all_db_to_jsonl(
     source_ids: list[int] | None = None,
     collections: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Seçilen koleksiyonları ve (varsa) seçili kaynakların verilerini metrik bazlı ilerleme ile JSONL'e yazar."""
-    from sqlalchemy import func
-
+    """Veritabanındaki koleksiyonları (users, communities, posts) seçili dizine JSONL olarak aktarır."""
     reset_export_cancel()
     base_dir = resolve_export_dir(export_dir)
     if base_dir is None:
@@ -338,7 +366,6 @@ def export_all_db_to_jsonl(
     user_sources = [s for s in all_sources if s.source_type == "user"]
     comm_sources = [s for s in all_sources if s.source_type != "user"]
 
-    # Her seçili metrik için başlangıç toplamlarını hesapla
     totals = {
         "users": len(user_sources),
         "communities": len(comm_sources),
@@ -346,23 +373,11 @@ def export_all_db_to_jsonl(
         "posts": 0,
         "comments": 0,
     }
-    if "followers" in selected and (filtered_source_ids or not has_filter):
-        fq = db.query(func.count(UserFollower.id))
-        if has_filter:
-            fq = fq.filter(UserFollower.source_id.in_(filtered_source_ids))
-        totals["followers"] = int(fq.scalar() or 0)
-
     if "posts" in selected and (filtered_source_ids or not has_filter):
         pq = db.query(func.count(Post.id))
         if has_filter:
             pq = pq.filter(Post.source_id.in_(filtered_source_ids))
         totals["posts"] = int(pq.scalar() or 0)
-
-    if "comments" in selected and (filtered_source_ids or not has_filter):
-        cq = db.query(func.count(Comment.id))
-        if has_filter:
-            cq = cq.join(Post, Comment.post_id == Post.id).filter(Post.source_id.in_(filtered_source_ids))
-        totals["comments"] = int(cq.scalar() or 0)
 
     _init_export_progress(totals, selected)
 
@@ -387,55 +402,8 @@ def export_all_db_to_jsonl(
             counts["communities"] = len(rows)
             _update_export_metric("communities", written=len(rows), status="completed")
 
-        # 3) Takipçiler ve Takipten Çıkanlar (followers.jsonl)
-        if "followers" in selected and not is_export_cancelled():
-            _update_export_metric("followers", status="running")
-            out_file = base_dir / "followers.jsonl"
-            out_file.unlink(missing_ok=True)
-
-            if filtered_source_ids or not has_filter:
-                f_q = db.query(UserFollower)
-                if has_filter:
-                    f_q = f_q.filter(UserFollower.source_id.in_(filtered_source_ids))
-
-                buffer: list[dict[str, Any]] = []
-                for f in f_q.yield_per(5000):
-                    if is_export_cancelled():
-                        cancelled = True
-                        break
-                    src = sources_map.get(f.source_id)
-                    is_following = bool(getattr(f, "is_following", True))
-                    buffer.append(
-                        {
-                            "record_type": "follower",
-                            "status": "following" if is_following else "unfollowed",
-                            "status_label": "Takipçi" if is_following else "Takipten Çıktı",
-                            "target_source_id": f.source_id,
-                            "target_vk_owner_id": src.vk_owner_id if src else None,
-                            "target_screen_name": src.screen_name if src else None,
-                            "target_title": src.title if src else None,
-                            "target_url": src.url if src else None,
-                            **_model_to_full_dict(f),
-                        }
-                    )
-                    if len(buffer) >= 5000:
-                        _append_rows(out_file, buffer)
-                        counts["followers"] += len(buffer)
-                        buffer.clear()
-                        _update_export_metric("followers", written=counts["followers"], status="running")
-
-                if buffer and not cancelled:
-                    _append_rows(out_file, buffer)
-                    counts["followers"] += len(buffer)
-
-            _update_export_metric(
-                "followers",
-                written=counts["followers"],
-                status="cancelled" if cancelled else "completed",
-            )
-
-        # 4) Gönderiler (posts.jsonl)
-        if "posts" in selected and not cancelled and not is_export_cancelled():
+        # 3) Gönderiler (posts.jsonl)
+        if "posts" in selected and not is_export_cancelled():
             _update_export_metric("posts", status="running")
             out_file = base_dir / "posts.jsonl"
             out_file.unlink(missing_ok=True)
@@ -445,7 +413,7 @@ def export_all_db_to_jsonl(
                 if has_filter:
                     p_q = p_q.filter(Post.source_id.in_(filtered_source_ids))
 
-                buffer = []
+                buffer: list[dict[str, Any]] = []
                 for p in p_q.yield_per(2000):
                     if is_export_cancelled():
                         cancelled = True
@@ -473,49 +441,6 @@ def export_all_db_to_jsonl(
                 written=counts["posts"],
                 status="cancelled" if cancelled else "completed",
             )
-
-        # 5) Yorumlar (comments.jsonl)
-        if "comments" in selected and not cancelled and not is_export_cancelled():
-            _update_export_metric("comments", status="running")
-            out_file = base_dir / "comments.jsonl"
-            out_file.unlink(missing_ok=True)
-
-            if filtered_source_ids or not has_filter:
-                c_q = db.query(Comment).options(joinedload(Comment.post))
-                if has_filter:
-                    c_q = c_q.join(Post).filter(Post.source_id.in_(filtered_source_ids))
-
-                buffer = []
-                for c in c_q.yield_per(2000):
-                    if is_export_cancelled():
-                        cancelled = True
-                        break
-                    p = getattr(c, "post", None)
-                    src = sources_map.get(p.source_id) if p is not None else None
-                    buffer.append(
-                        {
-                            "record_type": "comment",
-                            "vk_post_id": p.vk_post_id if p is not None else None,
-                            "post_url": p.url if p is not None else None,
-                            **_source_context(src),
-                            **_model_to_full_dict(c),
-                        }
-                    )
-                    if len(buffer) >= 2000:
-                        _append_rows(out_file, buffer)
-                        counts["comments"] += len(buffer)
-                        buffer.clear()
-                        _update_export_metric("comments", written=counts["comments"], status="running")
-
-                if buffer and not cancelled:
-                    _append_rows(out_file, buffer)
-                    counts["comments"] += len(buffer)
-
-            _update_export_metric(
-                "comments",
-                written=counts["comments"],
-                status="cancelled" if cancelled else "completed",
-            )
     finally:
         _finish_export_progress(cancelled=cancelled or is_export_cancelled())
 
@@ -525,3 +450,65 @@ def export_all_db_to_jsonl(
         **counts,
     }
 
+def get_export_samples(
+    db: Session,
+    *,
+    source_id: int | None = None,
+    limit: int = 3,
+) -> dict[str, list[str]]:
+    """Veritabanındaki gerçek kayıtlardan users, communities ve posts için örnek JSONL satırları üretir."""
+    exported_at = datetime.now(timezone.utc).isoformat()
+
+    u_q = db.query(Source).filter(Source.source_type == "user")
+    if source_id is not None:
+        u_q = u_q.filter(Source.id == source_id)
+    user_lines = [
+        json.dumps(
+            {"exported_at": exported_at, "record_type": "user", **_model_to_full_dict(s)},
+            ensure_ascii=False,
+            default=_json_default,
+        )
+        for s in u_q.order_by(Source.id.desc()).limit(limit).all()
+    ]
+
+    c_q = db.query(Source).filter(Source.source_type != "user")
+    if source_id is not None:
+        c_q = c_q.filter(Source.id == source_id)
+    community_lines = [
+        json.dumps(
+            {"exported_at": exported_at, "record_type": "community", **_model_to_full_dict(s)},
+            ensure_ascii=False,
+            default=_json_default,
+        )
+        for s in c_q.order_by(Source.id.desc()).limit(limit).all()
+    ]
+
+    p_q = db.query(Post)
+    if source_id is not None:
+        p_q = p_q.filter(Post.source_id == source_id)
+    post_items = p_q.order_by(Post.published_at.desc()).limit(limit).all()
+    src_ids = {p.source_id for p in post_items}
+    src_map = (
+        {s.id: s for s in db.query(Source).filter(Source.id.in_(src_ids)).all()}
+        if src_ids
+        else {}
+    )
+    post_lines = [
+        json.dumps(
+            {
+                "exported_at": exported_at,
+                "record_type": "post",
+                **_source_context(src_map.get(p.source_id)),
+                **_model_to_full_dict(p),
+            },
+            ensure_ascii=False,
+            default=_json_default,
+        )
+        for p in post_items
+    ]
+
+    return {
+        "users": user_lines,
+        "communities": community_lines,
+        "posts": post_lines,
+    }

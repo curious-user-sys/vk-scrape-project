@@ -7,6 +7,7 @@ from app.db.session import get_db
 from app.schemas.vk import SourceCreate, SourceOut, SourceUpdate
 from app.services import sources as sources_service
 from app.tasks.manager import enqueue_user_source_sync
+from app.core.config import settings
 
 router = APIRouter(prefix="/sources", tags=["sources"])
 
@@ -22,17 +23,20 @@ def list_sources(db: Session = Depends(get_db)):
 
 @router.post("", response_model=SourceOut, status_code=status.HTTP_201_CREATED)
 def create_source(payload: SourceCreate, db: Session = Depends(get_db)):
+    effective_export_dir = payload.export_dir or settings.default_export_dir
     try:
         if payload.source_type == "user":
-            source = sources_service.create_user_source_card(db, input_ref=payload.input_ref)
-            enqueue_user_source_sync(source.id, export_dir=payload.export_dir)  # export_dir artık iletiliyor
+            source = sources_service.create_user_source_card(
+                db, input_ref=payload.input_ref, export_dir=effective_export_dir
+            )
+            enqueue_user_source_sync(source.id, export_dir=effective_export_dir)
             return source
         return sources_service.create_community_source(
-            db, input_ref=payload.input_ref, export_dir=payload.export_dir
+            db, input_ref=payload.input_ref, export_dir=effective_export_dir
         )
     except Exception:
         db.rollback()
-        raise  # HTTP koduna çeviri app/api/errors.py'de
+        raise
 
 
 @router.patch("/{source_id}", response_model=SourceOut)
@@ -60,13 +64,24 @@ def list_followers(
 
 
 @router.post("/{source_id}/sync-profile", response_model=SourceOut)
-def sync_source_profile(source_id: int, export_dir: str | None = Query(default=None),
-                        db: Session = Depends(get_db)):
-    ev = threading.Event()
+def sync_source_profile(
+    source_id: int,
+    export_dir: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    from fastapi import HTTPException
+
     with _active_profile_syncs_lock:
+        if source_id in _active_profile_syncs:
+            raise HTTPException(status_code=409, detail="Bu profil için zaten aktif bir senkronizasyon çalışıyor.")
+        ev = threading.Event()
         _active_profile_syncs[source_id] = ev
+
+    effective_export_dir = export_dir or settings.default_export_dir
     try:
-        return sources_service.sync_user_profile(db, source_id, export_dir=export_dir, stop_event=ev)
+        return sources_service.sync_user_profile(
+            db, source_id, export_dir=effective_export_dir, stop_event=ev
+        )
     finally:
         with _active_profile_syncs_lock:
             _active_profile_syncs.pop(source_id, None)

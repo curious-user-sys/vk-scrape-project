@@ -116,6 +116,15 @@ def parse_post(raw: dict, owner_id: int) -> dict:
     site = settings.vk_api_origin
     post_id = int(raw["id"])
 
+    raw_owner = raw.get("owner_id")
+    raw_from = raw.get("from_id")
+    if raw_owner is not None and int(raw_owner) != int(owner_id):
+        actual_owner_id = int(raw_owner)
+    elif int(owner_id) > 0 and raw_from is not None and int(raw_from) < 0:
+        actual_owner_id = int(raw_from)
+    else:
+        actual_owner_id = int(raw_owner) if raw_owner is not None else int(owner_id)
+
     copy_history = raw.get("copy_history") or []
     repost = (
         copy_history[0]
@@ -192,7 +201,8 @@ def parse_post(raw: dict, owner_id: int) -> dict:
 
     return {
         "vk_post_id": post_id,
-        "url": f"{site}/wall{owner_id}_{post_id}",
+        "owner_id": actual_owner_id,
+        "url": f"{site}/wall{actual_owner_id}_{post_id}",
         "text": clean_text or None,
         "published_at": published_at,
         "likes_count": int((raw.get("likes") or {}).get("count", 0)),
